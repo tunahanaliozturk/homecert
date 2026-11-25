@@ -213,6 +213,23 @@ fn a_leaf_does_not_outlive_its_issuer() {
     }
 }
 
+/// A serial of 16 random bytes: positive, and not rcgen's default, which is
+/// SHA-256 of the public key cut to 20 bytes.
+fn assert_random_serial(der: &[u8]) {
+    let cert = parse(der);
+    let serial = cert.raw_serial();
+    assert!(serial.len() >= 8, "{serial:02x?}");
+    assert_eq!(serial[0] & 0x80, 0, "negative: {serial:02x?}");
+    let hash = ring::digest::digest(
+        &ring::digest::SHA256,
+        &cert.public_key().subject_public_key.data,
+    );
+    let mut derived = hash.as_ref()[..20].to_vec();
+    derived[0] &= 0x7f;
+    let derived: Vec<u8> = derived.into_iter().skip_while(|b| *b == 0).collect();
+    assert_ne!(serial, derived.as_slice(), "serial derived from the key");
+}
+
 #[test]
 fn leaf_serials_are_random_and_positive() {
     let ca = Ca::create(Constraints::local(), OffsetDateTime::now_utc()).unwrap();
@@ -228,22 +245,42 @@ fn leaf_serials_are_random_and_positive() {
             ders(leaf.chain_pem()).remove(0)
         })
         .collect();
-    let serials: Vec<&[u8]> = leaves.iter().map(|der| parse(der).raw_serial()).collect();
-    assert_ne!(serials[0], serials[1]);
+    assert_ne!(
+        parse(&leaves[0]).raw_serial(),
+        parse(&leaves[1]).raw_serial()
+    );
     for der in &leaves {
-        let leaf = parse(der);
-        let serial = leaf.raw_serial();
-        assert!(serial.len() >= 8, "{serial:02x?}");
-        assert_eq!(serial[0] & 0x80, 0, "negative: {serial:02x?}");
-        // Not rcgen's default: SHA-256 of the public key, cut to 20 bytes.
-        let hash = ring::digest::digest(
-            &ring::digest::SHA256,
-            &leaf.public_key().subject_public_key.data,
+        assert_random_serial(der);
+    }
+}
+
+#[test]
+fn root_and_issuer_serials_are_random_and_positive() {
+    let ca = Ca::create(Constraints::local(), OffsetDateTime::now_utc()).unwrap();
+    assert_random_serial(&ders(ca.root_pem()).remove(0));
+    assert_random_serial(&ders(ca.issuer_pem()).remove(0));
+}
+
+#[test]
+fn an_expired_issuer_signs_nothing() {
+    // An intermediate that ended a day ago, fresh and read back from disk,
+    // and one that ends this very second.
+    let now = OffsetDateTime::now_utc();
+    let expired = Ca::create(Constraints::local(), now - Duration::days(CA_DAYS + 1)).unwrap();
+    let loaded = Ca::from_pem(
+        expired.root_pem(),
+        expired.issuer_pem(),
+        &expired.issuer_key_pem(),
+    )
+    .unwrap();
+    let ending = Ca::create(Constraints::local(), now - Duration::days(CA_DAYS)).unwrap();
+    for ca in [&expired, &loaded, &ending] {
+        let result = ca.issue(&names(&["app.test"]), LeafDays::default(), now);
+        assert!(
+            matches!(result, Err(Error::IssuerExpired(_))),
+            "{:?}",
+            result.map(|_| "a leaf")
         );
-        let mut derived = hash.as_ref()[..20].to_vec();
-        derived[0] &= 0x7f;
-        let derived: Vec<u8> = derived.into_iter().skip_while(|b| *b == 0).collect();
-        assert_ne!(serial, derived.as_slice(), "serial derived from the key");
     }
 }
 
@@ -417,7 +454,7 @@ fn only_the_v4_and_v6_exclusion_reads_as_no_ip_addresses() {
     let all_v6 = || GeneralSubtree::IpAddress(CidrSubnet::from_v6_prefix([0; 16], 0));
     let now = OffsetDateTime::now_utc();
     let read_back = |excluded: Vec<GeneralSubtree>| {
-        let mut params = ca_params("excluded".to_owned(), now, now, &dns_only, 1);
+        let mut params = ca_params("excluded".to_owned(), now, now, &dns_only, 1).unwrap();
         params.name_constraints.as_mut().unwrap().excluded_subtrees = excluded;
         let der = params
             .self_signed(&new_key().unwrap())
@@ -470,12 +507,13 @@ fn hand_built(root_cn: &str, root: &Constraints, issuer: &Constraints) -> (Strin
     let now = OffsetDateTime::now_utc();
     let later = now + Duration::days(30);
     let root = CertifiedIssuer::self_signed(
-        ca_params(root_cn.to_owned(), now, later, root, 1),
+        ca_params(root_cn.to_owned(), now, later, root, 1).unwrap(),
         new_key().unwrap(),
     )
     .unwrap();
     let issuer_key = new_key().unwrap();
     let issuer_cert = ca_params("hand-built issuer".to_owned(), now, later, issuer, 0)
+        .unwrap()
         .signed_by(&issuer_key, &root)
         .unwrap();
     (root.pem(), issuer_cert.pem(), issuer_key.serialize_pem())

@@ -25,6 +25,8 @@ pub enum Error {
     NoNames,
     /// A leaf validity outside 1 to 825 days.
     LeafDays(u16),
+    /// The intermediate's validity ended at this time, so it signs nothing.
+    IssuerExpired(time::OffsetDateTime),
     /// rcgen could not build or sign a certificate.
     Certificate(rcgen::Error),
     /// The system random source failed.
@@ -61,6 +63,13 @@ impl fmt::Display for Error {
             Self::LeafDays(days) => {
                 write!(f, "{days} days is outside 1 to {} days", ca::LeafDays::MAX)
             }
+            Self::IssuerExpired(at) => write!(
+                f,
+                "the issuing certificate expired on {:04}-{:02}-{:02}; make a new CA with homecert rotate",
+                at.year(),
+                u8::from(at.month()),
+                at.day()
+            ),
             Self::Certificate(e) => write!(f, "cannot build the certificate: {e}"),
             Self::Random => f.write_str("the system random source failed"),
             Self::Parse(what) => write!(f, "cannot read {what}"),

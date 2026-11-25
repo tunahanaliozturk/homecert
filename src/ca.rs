@@ -136,7 +136,7 @@ impl Ca {
             not_after,
             &constraints,
             1,
-        );
+        )?;
         let root = CertifiedIssuer::self_signed(root_params, new_key()?)?;
 
         let mut issuer_params = ca_params(
@@ -145,7 +145,7 @@ impl Ca {
             not_after,
             &constraints,
             0,
-        );
+        )?;
         issuer_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         let issuer_key = new_key()?;
         let issuer_cert = issuer_params.signed_by(&issuer_key, &root)?;
@@ -245,7 +245,9 @@ impl Ca {
     /// # Errors
     ///
     /// [`Error::NoNames`] for an empty list, [`Error::Refused`] for the first
-    /// name outside the constraints, [`Error::Certificate`] if signing fails.
+    /// name outside the constraints, [`Error::IssuerExpired`] if the
+    /// intermediate has ended by `now`, [`Error::Certificate`] if signing
+    /// fails.
     pub fn issue(
         &self,
         names: &[SubjectName],
@@ -278,6 +280,11 @@ impl Ca {
     ) -> Result<Leaf, Error> {
         if names.is_empty() {
             return Err(Error::NoNames);
+        }
+        // Capping the leaf at the intermediate's end would otherwise give a
+        // leaf that ends before it starts.
+        if self.issuer_not_after <= now {
+            return Err(Error::IssuerExpired(self.issuer_not_after));
         }
         let mut params = CertificateParams::default();
         params.serial_number = Some(random_serial()?);
@@ -328,8 +335,9 @@ fn ca_params(
     not_after: OffsetDateTime,
     constraints: &Constraints,
     path_len: u8,
-) -> CertificateParams {
+) -> Result<CertificateParams, Error> {
     let mut params = CertificateParams::default();
+    params.serial_number = Some(random_serial()?);
     params.distinguished_name = DistinguishedName::new();
     params
         .distinguished_name
@@ -340,7 +348,7 @@ fn ca_params(
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     params.name_constraints = Some(name_constraints(constraints));
     params.use_authority_key_identifier_extension = path_len == 0;
-    params
+    Ok(params)
 }
 
 /// The nameConstraints value. Permitted subtrees only restrict names of their
@@ -459,7 +467,7 @@ fn random_hex() -> Result<String, Error> {
 /// with the top bit cleared so the number is positive and the next bit set so
 /// it always takes all 16 bytes. That leaves 126 random bits; the CA/Browser
 /// Forum asks for at least 64. Without it rcgen derives the serial from a
-/// hash of the public key.
+/// hash of the public key. Used for the root, the intermediate and leaves.
 fn random_serial() -> Result<SerialNumber, Error> {
     let mut bytes = [0u8; 16];
     SystemRandom::new()
