@@ -27,6 +27,14 @@ pub enum Error {
     LeafDays(u16),
     /// The intermediate's validity ended at this time, so it signs nothing.
     IssuerExpired(time::OffsetDateTime),
+    /// A target path of `issue` is the same file as the other one, or as a
+    /// file of the CA. Nothing was written.
+    PathClash {
+        /// The path given.
+        path: PathBuf,
+        /// What else it names.
+        other: &'static str,
+    },
     /// rcgen could not build or sign a certificate.
     Certificate(rcgen::Error),
     /// The system random source failed.
@@ -69,6 +77,11 @@ impl fmt::Display for Error {
                 at.year(),
                 u8::from(at.month()),
                 at.day()
+            ),
+            Self::PathClash { path, other } => write!(
+                f,
+                "{} is also the {other}; give each file its own path",
+                path.display()
             ),
             Self::Certificate(e) => write!(f, "cannot build the certificate: {e}"),
             Self::Random => f.write_str("the system random source failed"),

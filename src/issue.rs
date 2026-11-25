@@ -7,7 +7,7 @@ use time::OffsetDateTime;
 
 use crate::Error;
 use crate::ca::LeafDays;
-use crate::files::{Access, CaDir, Overwrite, write_file};
+use crate::files::{Access, CaDir, ISSUER_FILE, ISSUER_KEY_FILE, Overwrite, ROOT_FILE, write_file};
 use crate::names::SubjectName;
 
 /// Where `issue` writes the certificate chain and the key.
@@ -69,7 +69,8 @@ impl Output {
 ///
 /// [`Error::Refused`] for a name outside the CA's constraints, with nothing
 /// written; [`Error::Exists`] if the key file exists; [`Error::Io`] if the
-/// certificate path is a directory; otherwise the errors of [`CaDir::load`],
+/// certificate path is a directory; [`Error::PathClash`] if the certificate
+/// path names the key file or a file of the CA; otherwise the errors of [`CaDir::load`],
 /// [`crate::ca::Ca::issue`] and [`write_file`].
 pub fn issue(
     ca_dir: &CaDir,
@@ -87,6 +88,7 @@ pub fn issue(
             std::io::ErrorKind::IsADirectory.into(),
         ));
     }
+    check_targets(ca_dir, output)?;
     let leaf = ca_dir.load()?.issue(names, days, now)?;
     write_file(
         &output.key,
@@ -103,6 +105,50 @@ pub fn issue(
     .inspect_err(|_| {
         std::fs::remove_file(&output.key).ok();
     })
+}
+
+/// Refuses a certificate path that names the key file or one of the CA's
+/// files. The chain replaces what is there, so it would destroy the key it
+/// was issued with, or the CA itself. The key path cannot clash with a CA
+/// file, because it is never written over an existing file.
+fn check_targets(ca_dir: &CaDir, output: &Output) -> Result<(), Error> {
+    let cert = target(&output.cert);
+    let others = [
+        (output.key.clone(), "key file"),
+        (ca_dir.path().join(ROOT_FILE), "root certificate of the CA"),
+        (
+            ca_dir.path().join(ISSUER_FILE),
+            "issuer certificate of the CA",
+        ),
+        (ca_dir.path().join(ISSUER_KEY_FILE), "issuer key of the CA"),
+    ];
+    match others.into_iter().find(|(path, _)| target(path) == cert) {
+        Some((_, other)) => Err(Error::PathClash {
+            path: output.cert.clone(),
+            other,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// A file that may not exist yet, as its directory with `.`, `..` and links
+/// resolved, and its name in lower case. Windows and macOS ignore case in
+/// file names by default; on Linux this refuses `A.pem` beside `a.pem`,
+/// which costs nothing. A directory that does not exist is compared as
+/// given; the write into it fails anyway.
+fn target(path: &Path) -> (PathBuf, String) {
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    (
+        std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned()),
+        name,
+    )
 }
 
 #[cfg(test)]
@@ -197,6 +243,81 @@ mod tests {
         );
         assert!(matches!(err, Err(Error::Exists(_))));
         assert_eq!(std::fs::read(out.key()).unwrap(), b"keep me");
+    }
+
+    /// The same file for both would write the key, then replace it with the
+    /// chain, and the key would be lost.
+    #[test]
+    fn the_same_path_for_certificate_and_key_is_refused() {
+        let tmp = TempDir::new();
+        let dir = ca_dir(&tmp);
+        let list = names(&["app.test"]);
+        let sub = tmp.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let same = sub.join("app.pem");
+        for (cert, key) in [
+            (same.clone(), same.clone()),
+            (sub.join(".").join("app.pem"), same.clone()),
+            (sub.join("..").join("sub").join("app.pem"), same.clone()),
+            (sub.join("APP.pem"), same.clone()),
+        ] {
+            let out = Output::new(&cert, &key);
+            let err = issue(
+                &dir,
+                &list,
+                &out,
+                LeafDays::default(),
+                OffsetDateTime::now_utc(),
+            );
+            assert!(
+                matches!(
+                    &err,
+                    Err(Error::PathClash {
+                        other: "key file",
+                        ..
+                    })
+                ),
+                "{cert:?} and {key:?}: {err:?}"
+            );
+            assert!(!same.exists(), "{cert:?} and {key:?}: a file was written");
+        }
+        // The control: two names in the same directory are fine.
+        let out = Output::new(sub.join("app.pem"), sub.join("app-key.pem"));
+        issue(
+            &dir,
+            &list,
+            &out,
+            LeafDays::default(),
+            OffsetDateTime::now_utc(),
+        )
+        .unwrap();
+    }
+
+    /// The chain replaces an existing file, so pointed at the CA directory it
+    /// would destroy the issuer key or a CA certificate.
+    #[test]
+    fn a_certificate_path_onto_a_ca_file_is_refused() {
+        let tmp = TempDir::new();
+        let dir = ca_dir(&tmp);
+        let list = names(&["app.test"]);
+        for file in [ROOT_FILE, ISSUER_FILE, ISSUER_KEY_FILE] {
+            let before = std::fs::read(dir.path().join(file)).unwrap();
+            let out = Output::new(dir.path().join(file), tmp.path().join("app-key.pem"));
+            let err = issue(
+                &dir,
+                &list,
+                &out,
+                LeafDays::default(),
+                OffsetDateTime::now_utc(),
+            );
+            assert!(
+                matches!(&err, Err(Error::PathClash { .. })),
+                "{file}: {err:?}"
+            );
+            assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), before);
+            assert!(!tmp.path().join("app-key.pem").exists());
+        }
+        dir.load().unwrap();
     }
 
     #[test]
