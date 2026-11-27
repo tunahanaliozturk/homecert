@@ -50,6 +50,85 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-features
 
+  # The consumer probe (probe/README.md): every consumer on the runner
+  # verifies every fixture, with the fixture's root as its only anchor, and
+  # the results must match probe/expected.toml. Nothing is added to a store.
+  probe:
+    name: probe (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            require: openssl,go,java,node,python,dotnet,curl
+          - os: windows-latest
+            require: openssl,go,java,node,python,dotnet,curl,powershell
+          - os: macos-latest
+            require: openssl,go,java,node,python,dotnet,curl,swift
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "25"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "10.0.x"
+      - name: Write the fixtures
+        shell: bash
+        run: cargo run --example probe_fixtures -- "$RUNNER_TEMP/fixtures"
+      - name: Run every consumer
+        shell: bash
+        run: >-
+          python probe/run.py "$RUNNER_TEMP/fixtures"
+          --require "${{ matrix.require }}"
+          --table "$RUNNER_TEMP/consumers-${{ matrix.os }}.md"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: consumers-${{ matrix.os }}
+          path: ${{ runner.temp }}/consumers-${{ matrix.os }}.md
+          if-no-files-found: ignore
+
+  # Joins the three tables into the file committed as docs/consumers.md.
+  consumers-table:
+    needs: probe
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: consumers-*
+          path: tables
+          merge-multiple: true
+      - name: Join the tables
+        shell: bash
+        run: |
+          {
+            echo "# Consumers"
+            echo
+            echo "Written by the probe job of CI run $GITHUB_RUN_ID for commit $GITHUB_SHA. Each consumer was given the fixture's root as its only trust anchor; nothing was added to a certificate store. See probe/README.md for what each case is."
+            echo
+            cat tables/*.md
+          } > consumers.md
+      - uses: actions/upload-artifact@v7
+        with:
+          name: consumers.md
+          path: consumers.md
+
   deny:
     runs-on: ubuntu-latest
     steps:
