@@ -1,0 +1,478 @@
+"""Runs the consumer probe: every consumer on this machine verifies every
+fixture, and the results are compared with expected.toml.
+
+Usage:
+    cargo run --example probe_fixtures -- <dir>
+    python probe/run.py <dir> [--require a,b,...] [--table out.md]
+
+Needs Python 3.11 or newer (tomllib); 3.13 or newer also counts the
+certificates a server sends. Exits 1 if any result differs from
+expected.toml, if a control case is rejected anywhere, if a consumer gives no
+verdict, or if a consumer named in --require cannot be run. Writes the
+results as a Markdown section to --table, and prints it.
+
+Nothing here touches a trust store: every consumer is given the fixture's
+root as its only anchor.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import os
+import platform
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import threading
+import tomllib
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CONSUMERS_DIR = HERE / "consumers"
+SERVERS_DIR = HERE / "servers"
+OS = {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux")
+EXE = ".exe" if OS == "windows" else ""
+TIMEOUT = 600
+
+
+def is_ip(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
+    env = dict(os.environ)
+    # A module path inherited from PowerShell 7 breaks Windows PowerShell.
+    env.pop("PSModulePath", None)
+    return subprocess.run(
+        cmd, capture_output=True, text=True, timeout=TIMEOUT, env=env, **kwargs
+    )
+
+
+def first_line(cmd: list[str]) -> str:
+    try:
+        out = run(cmd)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f"unknown ({e})"
+    text = (out.stdout + out.stderr).strip()
+    return text.splitlines()[0] if text else "unknown"
+
+
+# --- Fixture servers ----------------------------------------------------------
+
+
+class TlsServer:
+    """An OpenSSL server (Python's ssl module) on 127.0.0.1 that sends the
+    whole chain file, answers one HTTP request per connection, and ignores
+    clients that give up during the handshake."""
+
+    def __init__(self, chain: Path, key: Path):
+        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.context.load_cert_chain(chain, key)
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self.listener.getsockname()[1]
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self) -> None:
+        while True:
+            try:
+                conn, _ = self.listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _serve(self, conn: socket.socket) -> None:
+        conn.settimeout(10)
+        try:
+            with self.context.wrap_socket(conn, server_side=True) as tls:
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    chunk = tls.recv(4096)
+                    if not chunk:
+                        return
+                    data += chunk
+                tls.sendall(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nok\n"
+                )
+        except (OSError, ssl.SSLError):
+            pass
+        finally:
+            conn.close()
+
+    def close(self) -> None:
+        self.listener.close()
+
+
+# --- Consumers -------------------------------------------------------------------
+#
+# Each consumer takes the list of cases (name, root, chain, host, port) and
+# returns {case: (verdict, reason)}, where the verdict is "accept", "reject"
+# or "error". A consumer that is not installed returns None.
+
+Case = tuple[str, Path, Path, str, int]
+
+
+def parse_verdicts(out: subprocess.CompletedProcess) -> dict[str, tuple[str, str]]:
+    verdicts = {}
+    for line in out.stdout.splitlines():
+        fields = line.rstrip("\r").split("\t")
+        if len(fields) >= 2 and fields[1] in ("accept", "reject", "error"):
+            verdicts[fields[0]] = (fields[1], fields[2] if len(fields) > 2 else "")
+    if out.returncode != 0 or not verdicts:
+        reason = f"exit {out.returncode}: {(out.stderr or out.stdout).strip()[:500]}"
+        print(f"  consumer failed, {reason}", file=sys.stderr)
+    return verdicts
+
+
+def cases_file(work: Path, cases: list[Case]) -> Path:
+    path = work / "run-cases.tsv"
+    path.write_text(
+        "".join(f"{n}\t{r}\t{c}\t{h}\t{p}\n" for n, r, c, h, p in cases),
+        encoding="utf-8",
+    )
+    return path
+
+
+def split_chain(chain: Path, work: Path) -> tuple[Path, Path]:
+    end = "-----END CERTIFICATE-----"
+    leaf, rest = chain.read_text(encoding="utf-8").split(end, 1)
+    leaf_path = work / f"{chain.parent.name}-leaf.pem"
+    rest_path = work / f"{chain.parent.name}-untrusted.pem"
+    leaf_path.write_text(leaf + end + "\n", encoding="utf-8")
+    rest_path.write_text(rest.lstrip(), encoding="utf-8")
+    return leaf_path, rest_path
+
+
+def consumer_openssl(cases: list[Case], work: Path):
+    if not shutil.which("openssl"):
+        return None
+    version = first_line(["openssl", "version"])
+    # LibreSSL, which macOS ships as openssl, has no -no-CApath or -no-CAstore.
+    isolate = ["-no-CApath", "-no-CAstore"] if version.startswith("OpenSSL") else []
+    verdicts = {}
+    for name, root, chain, host, _ in cases:
+        leaf, untrusted = split_chain(chain, work)
+        check = "-verify_ip" if is_ip(host) else "-verify_hostname"
+        out = run(
+            ["openssl", "verify", *isolate, "-purpose", "sslserver", check, host,
+             "-CAfile", str(root), "-untrusted", str(untrusted), str(leaf)]
+        )
+        text = (out.stdout + out.stderr).strip().replace("\n", " ")
+        # 2 is a failed verification; 1 and anything else is a usage or file
+        # error, which must not pass as a refusal.
+        verdict = {0: "accept", 2: "reject"}.get(out.returncode, "error")
+        verdicts[name] = (verdict, "" if verdict == "accept" else text)
+    return verdicts
+
+
+def consumer_python(cases: list[Case], work: Path):
+    verdicts = {}
+    for name, root, _, host, port in cases:
+        context = ssl.create_default_context(cafile=str(root))
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
+                with context.wrap_socket(raw, server_hostname=host):
+                    verdicts[name] = ("accept", "")
+        except ssl.SSLCertVerificationError as e:
+            verdicts[name] = ("reject", str(e))
+        except OSError as e:
+            # Any other TLS or socket failure is the harness's fault.
+            verdicts[name] = ("error", str(e))
+    return verdicts
+
+
+def consumer_curl(cases: list[Case], work: Path):
+    if not shutil.which("curl"):
+        return None
+    verdicts = {}
+    for name, root, _, host, port in cases:
+        url_host = f"[{host}]" if ":" in host else host
+        out = run(
+            ["curl", "--silent", "--show-error", "--output", os.devnull,
+             "--max-time", "20", "--cacert", str(root),
+             # Schannel builds fail on "revocation status unknown" otherwise;
+             # the fixtures have no CRL, and other builds ignore the option.
+             "--ssl-no-revoke",
+             "--connect-to", f"{host}:{port}:127.0.0.1:{port}",
+             f"https://{url_host}:{port}/"]
+        )
+        reason = f"exit {out.returncode}: {out.stderr.strip()}"
+        # 60: the peer's certificate was refused; 35: the TLS handshake failed,
+        # which is how some backends report it. Anything else (7 could not
+        # connect, 28 timed out, 2 bad option) is the harness's fault.
+        if out.returncode == 0:
+            verdicts[name] = ("accept", "")
+        elif out.returncode in (35, 60):
+            verdicts[name] = ("reject", reason)
+        else:
+            verdicts[name] = ("error", reason)
+    return verdicts
+
+
+def consumer_program(tool: str, cmd: list[str], cwd: Path = CONSUMERS_DIR):
+    """A consumer that is a program reading the cases file."""
+
+    def consumer(cases: list[Case], work: Path):
+        if not shutil.which(tool):
+            return None
+        return parse_verdicts(run([*cmd, str(cases_file(work, cases))], cwd=cwd))
+
+    return consumer
+
+
+def consumer_swift(cases: list[Case], work: Path):
+    if OS != "macos" or not shutil.which("swiftc"):
+        return None
+    binary = work / "verify-swift"
+    build = run(["swiftc", "-O", str(CONSUMERS_DIR / "verify.swift"), "-o", str(binary)])
+    if build.returncode != 0:
+        print(f"  swiftc failed: {build.stderr.strip()[:500]}", file=sys.stderr)
+        return {}
+    return parse_verdicts(run([str(binary), str(cases_file(work, cases))]))
+
+
+CONSUMERS = {
+    "openssl": (consumer_openssl, ["openssl", "version"]),
+    "go": (consumer_program("go", ["go", "run", "verify.go"]), ["go", "version"]),
+    "java": (consumer_program("java", ["java", "Verify.java"]), ["java", "-version"]),
+    "node": (consumer_program("node", ["node", "verify.mjs"]), ["node", "--version"]),
+    "python": (consumer_python, None),
+    "dotnet": (
+        consumer_program("dotnet", ["dotnet", "run", "verify.cs", "--"]),
+        ["dotnet", "--version"],
+    ),
+    "curl": (consumer_curl, ["curl", "--version"]),
+    "powershell": (
+        consumer_program(
+            "powershell",
+            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
+             "Bypass", "-File", "verify.ps1"],
+        )
+        if OS == "windows"
+        else (lambda cases, work: None),
+        ["powershell", "-NoProfile", "-Command", "$PSVersionTable.PSVersion.ToString()"],
+    ),
+    "swift": (consumer_swift, ["swift", "--version"]),
+}
+
+
+def version(name: str) -> str:
+    if name == "python":
+        return f"Python {platform.python_version()}, {ssl.OPENSSL_VERSION}"
+    text = first_line(CONSUMERS[name][1])
+    return f"Windows PowerShell {text}" if name == "powershell" else text
+
+
+# --- Servers: is the intermediate sent? -------------------------------------------
+
+
+def start_server(cmd: list[str], cwd: Path) -> tuple[subprocess.Popen, int]:
+    """Starts a server that prints its port on its first line."""
+    proc = subprocess.Popen(
+        cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    line = proc.stdout.readline().strip()
+    if not line.isdigit():
+        proc.kill()
+        raise RuntimeError(f"no port from {cmd[0]}: {line!r} {proc.stderr.read()[:500]}")
+    return proc, int(line)
+
+
+def chain_sent(root: Path, port: int) -> tuple[str, str]:
+    """Connects with only the root trusted. An intermediate the server does
+    not send makes the handshake fail; with Python 3.13 or newer the number
+    of certificates sent is counted as well."""
+    context = ssl.create_default_context(cafile=str(root))
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
+            with context.wrap_socket(raw, server_hostname="app.test") as tls:
+                if hasattr(tls, "get_unverified_chain"):
+                    count = len(tls.get_unverified_chain())
+                    if count < 2:
+                        return "not sent", f"{count} certificate sent"
+                    return "sent", f"{count} certificates sent"
+                return "sent", "handshake verified"
+    except ssl.SSLError as e:
+        return "not sent", str(e)
+    except OSError as e:
+        return "error", str(e)
+
+
+def servers(good: Path, work: Path) -> dict[str, tuple[str, str]]:
+    chain, key, root = good / "chain.pem", good / "key.pem", good / "root.pem"
+    results = {}
+
+    python = TlsServer(chain, key)
+    results["python"] = chain_sent(root, python.port)
+    python.close()
+
+    builds = {
+        "node": ("node", lambda: ["node", "server.mjs"]),
+        "go": ("go", lambda: build_go(work)),
+        "kestrel": ("dotnet", lambda: build_kestrel(work)),
+    }
+    for name, (tool, command) in builds.items():
+        if not shutil.which(tool):
+            continue
+        if name == "kestrel" and OS == "windows" and not os.environ.get("CI"):
+            # SslStream on Windows adds the server's intermediate to the
+            # user's CurrentUser\CA store. A CI runner is thrown away after
+            # the job; a developer's machine is not.
+            results[name] = ("skipped", "adds the intermediate to CurrentUser\\CA; runs only where CI is set")
+            continue
+        try:
+            cmd = command()
+            proc, port = start_server([*cmd, str(chain), str(key)], SERVERS_DIR)
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            results[name] = ("error", str(e)[:500])
+            continue
+        try:
+            results[name] = chain_sent(root, port)
+        finally:
+            proc.kill()
+            proc.wait()
+    return results
+
+
+def build_go(work: Path) -> list[str]:
+    binary = work / f"server-go{EXE}"
+    out = run(["go", "build", "-o", str(binary), "server.go"], cwd=SERVERS_DIR)
+    if out.returncode != 0:
+        raise RuntimeError(f"go build failed: {out.stderr[:500]}")
+    return [str(binary)]
+
+
+def build_kestrel(work: Path) -> list[str]:
+    # Built first and started directly: killing `dotnet run` would leave the
+    # server it started running.
+    output = work / "kestrel"
+    out = run(["dotnet", "build", "kestrel.cs", "-o", str(output)], cwd=SERVERS_DIR)
+    if out.returncode != 0:
+        raise RuntimeError(f"dotnet build failed: {out.stdout[-500:]}")
+    return ["dotnet", str(output / "kestrel.dll")]
+
+
+# --- Comparison and table -------------------------------------------------------------
+
+
+def expected_verdict(table: dict, consumer: str) -> str | None:
+    for key in (f"{consumer}.{OS}", consumer, "all"):
+        if key in table:
+            return table[key]
+    return None
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("fixtures", type=Path)
+    parser.add_argument("--require", default="", help="consumers that must run, comma-separated")
+    parser.add_argument("--table", type=Path, help="write the Markdown section here")
+    args = parser.parse_args()
+
+    fixtures = args.fixtures.resolve()
+    expected = tomllib.loads((HERE / "expected.toml").read_text(encoding="utf-8"))
+    work = fixtures / "work"
+    work.mkdir(exist_ok=True)
+    problems: list[str] = []
+
+    rows = [line.split("\t") for line in (fixtures / "cases.tsv").read_text(encoding="utf-8").splitlines()]
+    chains = sorted({chain for _, chain, _ in rows})
+    started = {c: TlsServer(fixtures / c / "chain.pem", fixtures / c / "key.pem") for c in chains}
+    cases: list[Case] = [
+        (name, fixtures / chain / "root.pem", fixtures / chain / "chain.pem", host, started[chain].port)
+        for name, chain, host in rows
+    ]
+    for name, *_ in rows:
+        if name not in expected.get("cases", {}):
+            problems.append(f"{name}: not in expected.toml")
+
+    results: dict[str, dict[str, tuple[str, str]]] = {}
+    for consumer, (function, _) in CONSUMERS.items():
+        print(f"running {consumer}", file=sys.stderr)
+        verdicts = function(cases, work)
+        if verdicts is None:
+            print(f"  {consumer} is not available here", file=sys.stderr)
+            continue
+        results[consumer] = verdicts
+    for server in started.values():
+        server.close()
+
+    required = [c for c in args.require.split(",") if c]
+    for consumer in required:
+        if consumer not in results:
+            problems.append(f"{consumer}: required but not available on this runner")
+
+    cells: dict[tuple[str, str], str] = {}
+    reasons: list[str] = []
+    for name, *_ in rows:
+        for consumer, verdicts in results.items():
+            verdict, reason = verdicts.get(name, ("error", "no verdict printed"))
+            want = expected_verdict(expected["cases"].get(name, {}), consumer)
+            cell = verdict
+            if verdict != want:
+                cell = f"**{verdict}** (expected {want})"
+                problems.append(f"{name} / {consumer}: {verdict}, expected {want}: {reason}")
+            # The harness must be able to say yes: whatever expected.toml says,
+            # a control chain is accepted by every consumer.
+            if name.startswith("control") and verdict != "accept":
+                problems.append(f"{name} / {consumer}: the control chain was not accepted")
+            cells[(name, consumer)] = cell
+            if reason:
+                reasons.append(f"- `{name}`, {consumer}: {reason[:300]}")
+
+    print("checking which servers send the intermediate", file=sys.stderr)
+    good = fixtures / expected["chain_sent"]["fixture"]
+    sent = servers(good, work)
+    for server, (result, detail) in sent.items():
+        want = expected_verdict(expected["chain_sent"], server)
+        if result != want and result != "skipped":
+            problems.append(f"chain from {server}: {result}, expected {want}: {detail}")
+        if result == "skipped" and os.environ.get("CI"):
+            problems.append(f"chain from {server}: skipped under CI")
+    # A required toolchain must also have run its server.
+    for server, tool in {"node": "node", "go": "go", "kestrel": "dotnet"}.items():
+        if tool in required and server not in sent:
+            problems.append(f"chain from {server}: {tool} is required but the server did not run")
+
+    consumers = list(results)
+    hosts = {name: host for name, _, host in rows}
+    lines = [
+        f"## {OS}: {platform.platform()}",
+        "",
+        "| Case | Host | " + " | ".join(consumers) + " |",
+        "| --- | --- | " + " | ".join("---" for _ in consumers) + " |",
+    ]
+    for name, *_ in rows:
+        lines.append(
+            f"| {name} | `{hosts[name]}` | "
+            + " | ".join(cells[(name, c)] for c in consumers)
+            + " |"
+        )
+    lines += ["", "| Server | Intermediate | Detail |", "| --- | --- | --- |"]
+    for server, (result, detail) in sent.items():
+        want = expected_verdict(expected["chain_sent"], server)
+        shown = result if result in (want, "skipped") else f"**{result}** (expected {want})"
+        lines.append(f"| {server} | {shown} | {detail[:200]} |")
+    lines += ["", "Versions:", ""]
+    lines += [f"- {c}: {version(c)}" for c in consumers]
+    lines += ["", "<details><summary>Why each case was rejected</summary>", "", *reasons, "", "</details>", ""]
+    if problems:
+        lines += ["Problems:", "", *[f"- {p}" for p in problems], ""]
+    text = "\n".join(lines)
+    print(text)
+    if args.table:
+        args.table.write_text(text, encoding="utf-8")
+    if problems:
+        print(f"{len(problems)} problem(s)", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

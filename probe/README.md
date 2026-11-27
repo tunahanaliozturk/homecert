@@ -1,0 +1,53 @@
+# Consumer probe
+
+homecert's safety rests on name constraints: a copy of the issuer key should not be able to sign for `example.com`. That only holds if the programs that check certificates honour the constraints. The probe asks each one, on each CI system, and compares the answers with [`expected.toml`](expected.toml). The joined results are in [`docs/consumers.md`](../docs/consumers.md).
+
+Nothing here touches a certificate store. Every consumer is given the case's root as its only trust anchor, in memory or as a file.
+
+## Cases
+
+[`examples/probe_fixtures.rs`](../examples/probe_fixtures.rs) writes one directory per chain (`root.pem`, `chain.pem` with the leaf then the intermediate, and an owner-only `key.pem`) and `cases.tsv`.
+
+| Case | Chain | Host | What it shows |
+| --- | --- | --- | --- |
+| `good` | homecert's own CA and a leaf from `issue` | `app.test` | A normal leaf is accepted. |
+| `good-ip` | the same | `127.0.0.1` | So is an address inside `127.0.0.0/8`. |
+| `forged-constrained` | homecert's intermediate, leaf signed with a copy of its key | `example.com` | The intermediate's constraints stop a stolen key. |
+| `forged-unconstrained-intermediate` | a root with homecert's constraints, an unconstrained intermediate under it | `example.com` | Whether the root's own constraints are enforced. homecert never keeps a root key, so this chain exists only here. |
+| `forged-ip` | homecert's intermediate, leaf signed with a copy of its key | `10.0.0.5` | IP constraints, outside `127.0.0.0/8`. |
+| `control`, `control-ip` | nothing constrained anywhere | `example.com`, `10.0.0.5` | Every consumer must accept these. A harness that rejects everything fails here. |
+
+The forged leaves fail only because of the constraints: the control chain carries the same names and is accepted. The example's own tests check every verdict with rustls-webpki and, where it is installed, `openssl verify`.
+
+## Consumers
+
+| Consumer | How it verifies |
+| --- | --- |
+| openssl | `openssl verify -no-CApath -no-CAstore -CAfile root.pem` with the host or address. |
+| go | `crypto/x509` `Verify` with the root as the only root ([`consumers/verify.go`](consumers/verify.go)). |
+| java | A TLS handshake through the JDK's PKIX trust manager, from a key store holding only the root ([`consumers/Verify.java`](consumers/Verify.java)). |
+| node | A TLS handshake with `ca` set to the root ([`consumers/verify.mjs`](consumers/verify.mjs)). |
+| python | A TLS handshake with `ssl.create_default_context(cafile=root)`. |
+| dotnet | `SslStream` with `CustomRootTrust` ([`consumers/verify.cs`](consumers/verify.cs)): CryptoAPI on Windows, Security.framework on macOS, OpenSSL on Linux. |
+| curl | `curl --cacert root.pem`, with whatever TLS backend the runner's curl has. |
+| powershell | Windows only. CryptoAPI through a chain engine whose only root is the case's root, then the SSL policy for the host ([`consumers/verify.ps1`](consumers/verify.ps1)). |
+| swift | macOS only. `SecTrust` with the root as the only anchor ([`consumers/verify.swift`](consumers/verify.swift)). |
+
+Each consumer prints `accept`, `reject`, or `error`. `error` means the harness failed (no connection, a file it could not read), and never counts as a refusal.
+
+The PowerShell consumer first allowed an unknown root instead of trusting this one. CryptoAPI then checks no name constraints at all, and every forged chain passed. A root has to be trusted, here through an in-memory exclusive root, before its constraints or the intermediate's are checked.
+
+## Servers
+
+The probe also starts HTTPS servers with the `good` chain and key and connects with only the root trusted, to see whether each server sends the intermediate: Python's `ssl`, Node's `https`, Go's `net/http` and ASP.NET Core Kestrel ([`servers/`](servers/)).
+
+On Windows, Kestrel's `SslStream` adds the intermediate to the user's `CurrentUser\CA` store when it starts. `run.py` therefore starts Kestrel on Windows only when `CI` is set, since a CI runner is thrown away after the job.
+
+## Running it
+
+```text
+cargo run --example probe_fixtures -- <new directory>
+python probe/run.py <that directory> [--require openssl,node,...] [--table out.md]
+```
+
+Python 3.11 or newer; 3.13 or newer also counts the certificates a server sends. A consumer that is not installed is skipped and listed, unless `--require` names it. The run exits 1 if any result differs from `expected.toml`, if a control case is rejected anywhere, or if a required consumer did not run.

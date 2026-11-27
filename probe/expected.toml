@@ -1,0 +1,51 @@
+# What each consumer must say about each probe case. probe/run.py fails if a
+# consumer says anything else. Look-up order for a consumer: "<consumer>.<os>"
+# (os is windows, linux or macos), then "<consumer>", then "all".
+#
+# Consumers: openssl, go, java, node, python, dotnet, curl, powershell
+# (Windows only), swift (macOS only). The cases are made by
+# examples/probe_fixtures.rs; probe/README.md says what each one is.
+
+# homecert's own leaf for app.test, localhost and 127.0.0.1.
+[cases.good]
+all = "accept"
+
+[cases.good-ip]
+all = "accept"
+
+# example.com, signed with a copy of homecert's issuer key. The intermediate
+# carries the constraints, so every consumer that checks them in an
+# intermediate refuses it. Java included: this is why homecert keeps no root
+# key and signs from a constrained intermediate (ADR 0002).
+[cases.forged-constrained]
+all = "reject"
+
+# example.com, under an intermediate without constraints, signed by a root
+# with homecert's constraints whose key was kept. Only the root's constraints
+# stand in the way. Java ignores constraints in a trust anchor.
+[cases.forged-unconstrained-intermediate]
+all = "reject"
+java = "accept"
+
+# 10.0.0.5, outside 127.0.0.0/8, signed with a copy of the issuer key.
+[cases.forged-ip]
+all = "reject"
+
+# Nothing constrained anywhere. run.py also requires "accept" here from every
+# consumer, whatever this file says.
+[cases.control]
+all = "accept"
+
+[cases.control-ip]
+all = "accept"
+
+# Whether a server given homecert's chain file sends the intermediate, so a
+# client that trusts only the root can build the path. Servers: python, node,
+# go, kestrel.
+[chain_sent]
+fixture = "good"
+all = "sent"
+# Kestrel on Windows 11 (.NET SDK 11.0.100, 2026-11-27) sent only the leaf on
+# the first handshake, and SslStream added the intermediate to the user's
+# CurrentUser\CA store. run.py therefore starts it on Windows only under CI.
+"kestrel.windows" = "not sent"
