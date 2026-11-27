@@ -51,6 +51,12 @@ ring = "0.17.14"
 time = "0.3.55"
 x509-parser = "0.18.1"
 
+# Writes the consumer probe's fixtures; its tests check them with webpki and
+# OpenSSL, so they run with `cargo test`.
+[[example]]
+name = "probe_fixtures"
+test = true
+
 [dev-dependencies]
 rustls-webpki = { version = "0.103.17", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = "1.16.0"
