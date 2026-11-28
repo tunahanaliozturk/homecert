@@ -93,11 +93,15 @@ jobs:
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: "10.0.x"
-      - name: Test the probe's own decisions
-        run: python -m unittest discover -s probe
       - name: Write the fixtures
         shell: bash
         run: cargo run --example probe_fixtures -- "$RUNNER_TEMP/fixtures"
+      # Includes every consumer pointed at a broken harness, which must say
+      # error (probe/test_run.py, HarnessFailures).
+      - name: Test the probe's own decisions
+        env:
+          HOMECERT_PROBE_FIXTURES: ${{ runner.temp }}/fixtures
+        run: python -m unittest discover -s probe -v
       - name: Run every consumer
         shell: bash
         run: >-

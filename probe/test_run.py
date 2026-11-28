@@ -6,9 +6,12 @@
 from __future__ import annotations
 
 import json
+import os
+import socket
 import ssl
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -147,6 +150,96 @@ class OnlyACertificateRefusalCounts(unittest.TestCase):
         self.assertEqual(run.chain_error(ssl.SSLError(1, "wrong version number")), "error")
         self.assertEqual(run.chain_error(ssl.SSLEOFError(8, "EOF in violation of protocol")), "error")
         self.assertEqual(run.chain_error(ConnectionRefusedError(10061, "refused")), "error")
+
+
+FIXTURES = os.environ.get("HOMECERT_PROBE_FIXTURES")
+# Consumers that verify the files without connecting; the rest connect.
+FILE_CONSUMERS = {"openssl", "go", "powershell", "swift"}
+
+
+@unittest.skipUnless(FIXTURES, "HOMECERT_PROBE_FIXTURES names no fixture directory")
+class HarnessFailures(unittest.TestCase):
+    """Every consumer on this machine, pointed at a broken harness, must say
+    error. Each fault runs as its own consumer call, so a consumer that
+    crashes on one fault cannot hide its verdict on another; a missing
+    verdict counts as error, as it does in run.py."""
+
+    def test_every_consumer_says_error_when_the_harness_fails(self):
+        good = Path(FIXTURES) / "good"
+        root, chain = good / "root.pem", good / "chain.pem"
+        server = run.TlsServer(chain, good / "key.pem")
+        hang_up = socket.create_server(("127.0.0.1", 0))
+        threading.Thread(target=self._serve, args=(hang_up, b""), daemon=True).start()
+        # A fatal handshake_failure alert after the ClientHello: TLS failed,
+        # but no certificate was ever looked at.
+        alert = socket.create_server(("127.0.0.1", 0))
+        threading.Thread(
+            target=self._serve, args=(alert, bytes.fromhex("15030300020228")), daemon=True
+        ).start()
+        dead = socket.create_server(("127.0.0.1", 0))
+        dead_port = dead.getsockname()[1]
+        dead.close()
+        wrong = []
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                empty, garbage = work / "empty.pem", work / "garbage.pem"
+                empty.write_text("", encoding="utf-8")
+                garbage.write_text(
+                    "-----BEGIN CERTIFICATE-----\n!!not base64!!\n-----END CERTIFICATE-----\n",
+                    encoding="utf-8",
+                )
+                everyone = set(run.CONSUMERS)
+                connecting = everyone - FILE_CONSUMERS
+                faults = [
+                    ("dead-port", root, chain, dead_port, connecting),
+                    ("hang-up", root, chain, hang_up.getsockname()[1], connecting),
+                    ("alert", root, chain, alert.getsockname()[1], connecting),
+                    ("missing-root", work / "missing.pem", chain, server.port, everyone),
+                    ("garbage-root", garbage, chain, server.port, everyone),
+                    ("empty-chain", root, empty, server.port, FILE_CONSUMERS),
+                ]
+                for consumer, (function, _) in run.CONSUMERS.items():
+                    for fault, root_file, chain_file, port, who in faults:
+                        if consumer not in who:
+                            continue
+                        try:
+                            verdicts = function(
+                                [(fault, root_file, chain_file, "app.test", port)], work
+                            )
+                        except Exception as e:  # run.py itself would stop here
+                            wrong.append(f"{consumer} / {fault}: run.py raised {e!r}")
+                            continue
+                        if verdicts is None:
+                            break
+                        verdict, reason = verdicts.get(fault, ("error", "no verdict"))
+                        print(f"{consumer} / {fault}: {verdict} {reason[:120]}", file=sys.stderr)
+                        if verdict != "error":
+                            wrong.append(f"{consumer} / {fault}: {verdict} {reason[:200]}")
+        finally:
+            server.close()
+            hang_up.close()
+            alert.close()
+        self.assertEqual(wrong, [])
+
+    @staticmethod
+    def _serve(listener: socket.socket, answer: bytes) -> None:
+        """Accepts each connection and closes it, after reading the
+        ClientHello and sending `answer` if there is one."""
+        while True:
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            try:
+                if answer:
+                    conn.settimeout(10)
+                    conn.recv(4096)
+                    conn.sendall(answer)
+            except OSError:
+                pass
+            finally:
+                conn.close()
 
 
 if __name__ == "__main__":

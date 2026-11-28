@@ -172,7 +172,11 @@ def consumer_openssl(cases: list[Case], work: Path):
     isolate = ["-no-CApath", "-no-CAstore"] if version.startswith("OpenSSL") else []
     verdicts = {}
     for name, root, chain, host, _ in cases:
-        leaf, untrusted = split_chain(chain, work)
+        try:
+            leaf, untrusted = split_chain(chain, work)
+        except (OSError, ValueError) as e:
+            verdicts[name] = ("error", f"cannot split {chain.name}: {e}")
+            continue
         check = "-verify_ip" if is_ip(host) else "-verify_hostname"
         out = run(
             ["openssl", "verify", *isolate, "-purpose", "sslserver", check, host,
@@ -199,8 +203,10 @@ def openssl_verdict(returncode: int, text: str) -> str:
 def consumer_python(cases: list[Case], work: Path):
     verdicts = {}
     for name, root, _, host, port in cases:
-        context = ssl.create_default_context(cafile=str(root))
         try:
+            # A root file that is missing or holds no certificate raises
+            # OSError (ssl.SSLError is one) here, which is the harness's fault.
+            context = ssl.create_default_context(cafile=str(root))
             with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
                 with context.wrap_socket(raw, server_hostname=host):
                     verdicts[name] = ("accept", "")

@@ -12,7 +12,13 @@
 # Usage: powershell -NoProfile -File verify.ps1 <cases file>. Each line of the
 # cases file is case, root file, chain file, host and port, separated by tabs.
 # Prints "case<TAB>accept", "case<TAB>reject<TAB>reason", or
-# "case<TAB>error<TAB>reason" when a CryptoAPI call itself failed.
+# "case<TAB>error<TAB>reason".
+#
+# A refusal is a name constraint status bit on the chain, or a name mismatch
+# from the SSL policy. Any other chain status (an untrusted root, a broken
+# signature, a missing intermediate) or policy error means the harness built
+# the wrong chain, so it is an error, as is a failed CryptoAPI call or a file
+# that holds no certificate.
 
 param([string]$Cases)
 $ErrorActionPreference = 'Stop'
@@ -84,6 +90,12 @@ public static class ExclusiveRoot
     static extern bool CertVerifyCertificateChainPolicy(IntPtr policy, IntPtr chain, ref PolicyPara para,
         ref PolicyStatus status);
 
+    // CERT_TRUST_INVALID_NAME_CONSTRAINTS, HAS_NOT_SUPPORTED_NAME_CONSTRAINT,
+    // HAS_NOT_DEFINED_NAME_CONSTRAINT, HAS_NOT_PERMITTED_NAME_CONSTRAINT and
+    // HAS_EXCLUDED_NAME_CONSTRAINT.
+    const int NameConstraintBits = 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x8000;
+    const int CertECnNoMatch = unchecked((int)0x800B010F);
+
     static IntPtr MemoryStore(IntPtr[] certs)
     {
         // CERT_STORE_PROV_MEMORY
@@ -92,19 +104,26 @@ public static class ExclusiveRoot
         foreach (IntPtr cert in certs)
         {
             // CERT_STORE_ADD_ALWAYS
-            if (!CertAddCertificateContextToStore(store, cert, 4, IntPtr.Zero)) throw new Win32Exception();
+            if (!CertAddCertificateContextToStore(store, cert, 4, IntPtr.Zero))
+            {
+                Win32Exception failed = new Win32Exception();
+                CertCloseStore(store, 0);
+                throw failed;
+            }
         }
         return store;
     }
 
-    // Returns null when the chain and the host are accepted, or why not.
+    // Returns null when the chain and the host are accepted, or why they
+    // were refused. Throws when the harness is at fault.
     public static string Verify(IntPtr root, IntPtr leaf, IntPtr[] intermediates, string host)
     {
-        IntPtr roots = MemoryStore(new IntPtr[] { root });
-        IntPtr others = MemoryStore(intermediates);
+        IntPtr roots = IntPtr.Zero, others = IntPtr.Zero;
         IntPtr engine = IntPtr.Zero, chain = IntPtr.Zero, name = IntPtr.Zero, ssl = IntPtr.Zero;
         try
         {
+            roots = MemoryStore(new IntPtr[] { root });
+            others = MemoryStore(intermediates);
             EngineConfig config = new EngineConfig();
             config.cbSize = Marshal.SizeOf(typeof(EngineConfig));
             config.hExclusiveRoot = roots;
@@ -119,6 +138,7 @@ public static class ExclusiveRoot
             if (status != 0)
             {
                 string why = "chain error status 0x" + status.ToString("x");
+                if ((status & NameConstraintBits) == 0) throw new InvalidOperationException(why);
                 if ((status & 0x4000) != 0) why += " (HasNotPermittedNameConstraint)";
                 if ((status & 0x8000) != 0) why += " (HasExcludedNameConstraint)";
                 return why;
@@ -139,7 +159,9 @@ public static class ExclusiveRoot
             // CERT_CHAIN_POLICY_SSL
             if (!CertVerifyCertificateChainPolicy(new IntPtr(4), chain, ref policy, ref result))
                 throw new Win32Exception();
-            if (result.dwError != 0) return "SSL policy error 0x" + result.dwError.ToString("x");
+            if (result.dwError == CertECnNoMatch) return "SSL policy error 0x800b010f (CERT_E_CN_NO_MATCH)";
+            if (result.dwError != 0)
+                throw new InvalidOperationException("SSL policy error 0x" + result.dwError.ToString("x"));
             return null;
         }
         finally
@@ -148,8 +170,8 @@ public static class ExclusiveRoot
             if (name != IntPtr.Zero) Marshal.FreeHGlobal(name);
             if (chain != IntPtr.Zero) CertFreeCertificateChain(chain);
             if (engine != IntPtr.Zero) CertFreeCertificateChainEngine(engine);
-            CertCloseStore(others, 0);
-            CertCloseStore(roots, 0);
+            if (others != IntPtr.Zero) CertCloseStore(others, 0);
+            if (roots != IntPtr.Zero) CertCloseStore(roots, 0);
         }
     }
 }
@@ -165,10 +187,13 @@ function Read-Pem([string]$Path) {
 foreach ($line in [IO.File]::ReadAllLines($Cases)) {
     $f = $line.Split("`t")
     try {
-        $root = @(Read-Pem $f[1])[0]
+        $roots = @(Read-Pem $f[1])
         $certs = @(Read-Pem $f[2])
-        $others = [IntPtr[]]@($certs[1..($certs.Count - 1)] | ForEach-Object { $_.Handle })
-        $why = [ExclusiveRoot]::Verify($root.Handle, $certs[0].Handle, $others, $f[3])
+        if ($roots.Count -eq 0) { throw "no certificate in $($f[1])" }
+        if ($certs.Count -eq 0) { throw "no certificate in $($f[2])" }
+        # Everything after the leaf; @() keeps a one-certificate chain empty.
+        $others = [IntPtr[]]@($certs | Select-Object -Skip 1 | ForEach-Object { $_.Handle })
+        $why = [ExclusiveRoot]::Verify($roots[0].Handle, $certs[0].Handle, $others, $f[3])
         if ($null -eq $why) { "$($f[0])`taccept" } else { "$($f[0])`treject`t$why" }
     } catch {
         "$($f[0])`terror`t$($_.Exception.Message)"

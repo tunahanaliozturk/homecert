@@ -5,19 +5,25 @@
 //
 // Usage: dotnet run verify.cs -- <cases file>. Each line of the cases file is
 // case, root file, chain file, host and port, separated by tabs. Prints
-// "case<TAB>accept", "case<TAB>reject<TAB>reason" when the handshake refuses
-// the certificate, or "case<TAB>error<TAB>reason" for anything else, so a
-// broken harness cannot pass as a refusal. Needs the .NET 10 SDK or newer for
-// file-based apps.
+// "case<TAB>accept", "case<TAB>reject<TAB>reason", or
+// "case<TAB>error<TAB>reason". Needs the .NET 10 SDK or newer for file-based
+// apps.
+//
+// The verdict comes from the certificate validation callback, which sees the
+// SslPolicyErrors .NET computed: reject only when the callback ran and
+// reported errors. A handshake that failed any other way (a refused
+// connection, a server that hung up or sent an alert, a root file that does
+// not parse) never judged a certificate, so it is an error, even when .NET
+// reports it as an AuthenticationException.
 
 using System.Net.Security;
-using System.Security.Authentication;
 using System.Net.Sockets;
 using System.Security.Cryptography.X509Certificates;
 
 foreach (var line in File.ReadAllLines(args[0]))
 {
     var f = line.Split('\t');
+    SslPolicyErrors? seen = null;
     try
     {
         // CreateFromPemFile would look for a private key in the same file.
@@ -35,12 +41,17 @@ foreach (var line in File.ReadAllLines(args[0]))
             TargetHost = f[3],
             CertificateChainPolicy = policy,
             CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+            RemoteCertificateValidationCallback = (_, _, _, errors) =>
+            {
+                seen = errors;
+                return errors == SslPolicyErrors.None;
+            },
         });
         Console.WriteLine($"{f[0]}\taccept");
     }
-    catch (AuthenticationException e)
+    catch (Exception e) when (seen is { } errors && errors != SslPolicyErrors.None)
     {
-        Console.WriteLine($"{f[0]}\treject\t{e.Message.ReplaceLineEndings(" ")}");
+        Console.WriteLine($"{f[0]}\treject\t{errors}: {e.Message.ReplaceLineEndings(" ")}");
     }
     catch (Exception e)
     {
