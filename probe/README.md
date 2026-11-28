@@ -25,13 +25,13 @@ Each forged leaf holds only the case's host. Two accepted cases show that the fo
 
 | Consumer | How it verifies |
 | --- | --- |
-| openssl | `openssl verify -no-CApath -no-CAstore -CAfile root.pem` with the host or address. |
+| openssl | `openssl verify -no-CApath -no-CAstore -CAfile root.pem` with the host or address. LibreSSL, which macOS ships as `openssl`, has neither flag and would read its default certificate directory, so it gets `-CApath` pointing at an empty directory instead. |
 | go | `crypto/x509` `Verify` with the root as the only root ([`consumers/verify.go`](consumers/verify.go)). |
 | java | A TLS handshake through the JDK's PKIX trust manager, from a key store holding only the root ([`consumers/Verify.java`](consumers/Verify.java)). |
 | node | A TLS handshake with `ca` set to the root ([`consumers/verify.mjs`](consumers/verify.mjs)). |
 | python | A TLS handshake with `ssl.create_default_context(cafile=root)`. |
 | dotnet | `SslStream` with `CustomRootTrust` ([`consumers/verify.cs`](consumers/verify.cs)): CryptoAPI on Windows, Security.framework on macOS, OpenSSL on Linux. |
-| curl | `curl --cacert root.pem`, with whatever TLS backend the runner's curl has. |
+| curl | `curl --cacert root.pem`. On Windows it is Windows' own `System32\curl.exe` (Schannel), not the `curl` that Git puts on `PATH`; elsewhere the `curl` on `PATH`. The table records its version line and TLS backend. |
 | powershell | Windows only. CryptoAPI through a chain engine whose only root is the case's root, then the SSL policy for the host ([`consumers/verify.ps1`](consumers/verify.ps1)). |
 | swift | macOS only. `SecTrust` with the root as the only anchor ([`consumers/verify.swift`](consumers/verify.swift)). |
 

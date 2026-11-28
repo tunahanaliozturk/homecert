@@ -167,9 +167,7 @@ def split_chain(chain: Path, work: Path) -> tuple[Path, Path]:
 def consumer_openssl(cases: list[Case], work: Path):
     if not shutil.which("openssl"):
         return None
-    version = first_line(["openssl", "version"])
-    # LibreSSL, which macOS ships as openssl, has no -no-CApath or -no-CAstore.
-    isolate = ["-no-CApath", "-no-CAstore"] if version.startswith("OpenSSL") else []
+    isolate = openssl_isolation(first_line(["openssl", "version"]), work)
     verdicts = {}
     for name, root, chain, host, _ in cases:
         try:
@@ -186,6 +184,18 @@ def consumer_openssl(cases: list[Case], work: Path):
         verdict = openssl_verdict(out.returncode, text)
         verdicts[name] = (verdict, "" if verdict == "accept" else text)
     return verdicts
+
+
+def openssl_isolation(version: str, work: Path) -> list[str]:
+    """The flags that keep `openssl verify` from trusting anything but
+    -CAfile. LibreSSL, which macOS ships as openssl, has no -no-CApath or
+    -no-CAstore, and without -CApath it reads the default certificate
+    directory; an empty directory as -CApath keeps that out."""
+    if version.startswith("OpenSSL"):
+        return ["-no-CApath", "-no-CAstore"]
+    empty = work / "empty-capath"
+    empty.mkdir(exist_ok=True)
+    return ["-CApath", str(empty)]
 
 
 def openssl_verdict(returncode: int, text: str) -> str:
@@ -218,14 +228,38 @@ def consumer_python(cases: list[Case], work: Path):
     return verdicts
 
 
+def curl_command(os_name: str, env: Mapping[str, str]) -> str:
+    """Windows' own curl, which uses Schannel. Under `shell: bash` on a
+    Windows runner, `curl` on PATH is Git's, with another TLS backend."""
+    if os_name == "windows":
+        return str(Path(env.get("SystemRoot", r"C:\Windows")) / "System32" / "curl.exe")
+    return "curl"
+
+
+CURL = curl_command(OS, os.environ)
+
+
+def curl_backend(version_line: str) -> str:
+    """The TLS backend in curl's version line: what follows libcurl/x.y and
+    names a TLS library, such as "Schannel" or "OpenSSL/3.0.13"."""
+    tls = re.compile(
+        r"^\(?(Schannel|SecureTransport|OpenSSL|LibreSSL|BoringSSL|AWS-LC|quictls|"
+        r"GnuTLS|wolfSSL|mbedTLS|rustls|BearSSL)\b",
+        re.IGNORECASE,
+    )
+    words = version_line.split()
+    found = [w for w in words if tls.match(w)]
+    return " ".join(found) if found else "unknown"
+
+
 def consumer_curl(cases: list[Case], work: Path):
-    if not shutil.which("curl"):
+    if not shutil.which(CURL):
         return None
     verdicts = {}
     for name, root, _, host, port in cases:
         url_host = f"[{host}]" if ":" in host else host
         out = run(
-            ["curl", "--silent", "--show-error", "--output", os.devnull,
+            [CURL, "--silent", "--show-error", "--output", os.devnull,
              "--max-time", "20", "--cacert", str(root),
              # Schannel builds fail on "revocation status unknown" otherwise;
              # the fixtures have no CRL, and other builds ignore the option.
@@ -296,7 +330,7 @@ CONSUMERS = {
         consumer_program("dotnet", ["dotnet", "run", "verify.cs", "--"]),
         ["dotnet", "--version"],
     ),
-    "curl": (consumer_curl, ["curl", "--version"]),
+    "curl": (consumer_curl, [CURL, "--version"]),
     "powershell": (
         consumer_program(
             "powershell",
@@ -315,6 +349,8 @@ def version(name: str) -> str:
     if name == "python":
         return f"Python {platform.python_version()}, {ssl.OPENSSL_VERSION}"
     text = first_line(CONSUMERS[name][1])
+    if name == "curl":
+        return f"{text} (TLS backend: {curl_backend(text)})"
     return f"Windows PowerShell {text}" if name == "powershell" else text
 
 

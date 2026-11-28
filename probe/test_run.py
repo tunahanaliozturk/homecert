@@ -152,6 +152,48 @@ class OnlyACertificateRefusalCounts(unittest.TestCase):
         self.assertEqual(run.chain_error(ConnectionRefusedError(10061, "refused")), "error")
 
 
+class PlatformTools(unittest.TestCase):
+    def test_libressl_gets_an_empty_capath_instead_of_the_no_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            self.assertEqual(
+                run.openssl_isolation("OpenSSL 3.5.6 7 Apr 2026", work),
+                ["-no-CApath", "-no-CAstore"],
+            )
+            flags = run.openssl_isolation("LibreSSL 3.3.6", work)
+            self.assertEqual(flags[0], "-CApath")
+            capath = Path(flags[1])
+            self.assertTrue(capath.is_dir())
+            self.assertEqual(list(capath.iterdir()), [])
+
+    def test_windows_uses_its_own_curl(self):
+        self.assertEqual(
+            run.curl_command("windows", {"SystemRoot": r"C:\Windows"}),
+            str(Path(r"C:\Windows") / "System32" / "curl.exe"),
+        )
+        self.assertEqual(run.curl_command("linux", {}), "curl")
+        self.assertEqual(run.curl_command("macos", {"SystemRoot": "x"}), "curl")
+
+    def test_the_curl_tls_backend_is_named(self):
+        self.assertEqual(
+            run.curl_backend(
+                "curl 8.21.0 (Windows) libcurl/8.21.0 Schannel zlib/1.3.2 WinIDN WinLDAP"
+            ),
+            "Schannel",
+        )
+        self.assertEqual(
+            run.curl_backend(
+                "curl 8.5.0 (x86_64-pc-linux-gnu) libcurl/8.5.0 OpenSSL/3.0.13 zlib/1.3"
+            ),
+            "OpenSSL/3.0.13",
+        )
+        self.assertEqual(
+            run.curl_backend("curl 8.7.1 (x86_64-apple-darwin25.0) libcurl/8.7.1 (SecureTransport) LibreSSL/3.3.6 zlib/1.2.12"),
+            "(SecureTransport) LibreSSL/3.3.6",
+        )
+        self.assertEqual(run.curl_backend("curl 8.0 (x) libcurl/8.0 zlib/1.3"), "unknown")
+
+
 FIXTURES = os.environ.get("HOMECERT_PROBE_FIXTURES")
 # Consumers that verify the files without connecting; the rest connect.
 FILE_CONSUMERS = {"openssl", "go", "powershell", "swift"}
