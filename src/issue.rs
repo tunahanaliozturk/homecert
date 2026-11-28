@@ -163,6 +163,7 @@ fn target(path: &Path) -> (PathBuf, String) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
     use std::io::Write;
 
     use super::*;
