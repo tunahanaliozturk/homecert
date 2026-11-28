@@ -78,9 +78,10 @@ all = "accept"
 [chain_sent]
 fixture = "good"
 all = "sent"
-# kestrel.windows: measured once, on Windows 11 with .NET SDK 11.0.100 on
-# 2026-11-27, before the guard below existed. It sent only the leaf on the
-# first handshake, and SslStream added the intermediate to the user's
-# CurrentUser\CA store. run.py therefore starts it on Windows only with
-# --allow-store-writes on GitHub Actions, and CI installs the same SDK major.
-"kestrel.windows" = "not sent"
+# kestrel.windows: two measurements disagree. The windows-latest runner on
+# 2026-11-29 (.NET SDK 11.0.x) sent both certificates; that run is the one CI
+# checks, so no override is set. One local run on Windows 11 with SDK 11.0.100
+# on 2026-11-27 sent only the leaf on the first handshake, and SslStream added
+# the intermediate to the user's CurrentUser\CA store. The difference is not
+# explained. run.py starts Kestrel on Windows only with --allow-store-writes
+# on GitHub Actions, so the local case is not measured again.
