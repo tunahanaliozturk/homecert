@@ -132,18 +132,28 @@ fn check_targets(ca_dir: &CaDir, output: &Output) -> Result<(), Error> {
 }
 
 /// A file that may not exist yet, as its directory with `.`, `..` and links
-/// resolved, and its name in lower case. Windows and macOS ignore case in
-/// file names by default; on Linux this refuses `A.pem` beside `a.pem`,
-/// which costs nothing. A directory that does not exist is compared as
-/// given; the write into it fails anyway.
+/// resolved, and its name in lower case without trailing dots and spaces.
+/// An existing file is first replaced by its canonical path, which resolves
+/// links and, on Windows, 8.3 short names. Windows ignores trailing dots and
+/// spaces in a file name, and Windows and macOS ignore case by default; on
+/// Linux this refuses `A.pem` beside `a.pem`, which costs nothing. Case is
+/// folded for ASCII only, and Unicode normalisation (NFC against NFD) is not
+/// compared. A directory that does not exist is compared as given; the write
+/// into it fails anyway.
 fn target(path: &Path) -> (PathBuf, String) {
+    let canonical = std::fs::canonicalize(path).ok();
+    let path = canonical.as_deref().unwrap_or(path);
     let dir = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let name = path
         .file_name()
-        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .map(|name| {
+            name.to_string_lossy()
+                .trim_end_matches(['.', ' '])
+                .to_ascii_lowercase()
+        })
         .unwrap_or_default();
     (
         std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned()),
@@ -153,6 +163,8 @@ fn target(path: &Path) -> (PathBuf, String) {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
     use crate::ca::Ca;
     use crate::files::test_support::{TempDir, owner_only};
@@ -318,6 +330,82 @@ mod tests {
             assert!(!tmp.path().join("app-key.pem").exists());
         }
         dir.load().unwrap();
+    }
+
+    /// Windows opens `issuer-key.pem.` and `issuer-key.pem ` as
+    /// `issuer-key.pem` itself, so each would replace the key. Elsewhere they
+    /// are other files, and refusing them costs nothing.
+    #[test]
+    fn trailing_dots_and_spaces_on_a_ca_file_are_refused() {
+        let tmp = TempDir::new();
+        let dir = ca_dir(&tmp);
+        let list = names(&["app.test"]);
+        let key_file = dir.path().join(ISSUER_KEY_FILE);
+        let before = std::fs::read(&key_file).unwrap();
+        let aliases = [
+            dir.path().join(format!("{ISSUER_KEY_FILE}.")),
+            dir.path().join(format!("{ISSUER_KEY_FILE} ")),
+            dir.path().join(format!("{ISSUER_KEY_FILE}. .")),
+        ];
+        for cert in aliases {
+            let out = Output::new(&cert, tmp.path().join("app-key.pem"));
+            let err = issue(
+                &dir,
+                &list,
+                &out,
+                LeafDays::default(),
+                OffsetDateTime::now_utc(),
+            );
+            assert!(
+                matches!(
+                    &err,
+                    Err(Error::PathClash {
+                        other: "issuer key of the CA",
+                        ..
+                    })
+                ),
+                "{cert:?}: {err:?}"
+            );
+            assert_eq!(std::fs::read(&key_file).unwrap(), before, "{cert:?}");
+            assert!(!tmp.path().join("app-key.pem").exists(), "{cert:?}");
+        }
+        dir.load().unwrap();
+    }
+
+    /// An existing file and its 8.3 short name are one target. homecert's
+    /// own files are made by a hard link, which gets no short name, so the
+    /// file here is written plainly.
+    #[cfg(windows)]
+    #[test]
+    fn an_existing_file_and_its_short_name_are_one_target() {
+        let tmp = TempDir::new();
+        let long = tmp.path().join("issuer-key-copy.pem");
+        std::fs::write(&long, b"x").unwrap();
+        let Some(short) = short_name(&long) else {
+            writeln!(
+                std::io::stderr(),
+                "skipped: the volume made no 8.3 short name for {long:?}"
+            )
+            .unwrap();
+            return;
+        };
+        assert_eq!(target(&short), target(&long), "{short:?} and {long:?}");
+    }
+
+    /// The 8.3 short name of an existing file, from `cmd`, or `None` when
+    /// the volume makes none.
+    #[cfg(windows)]
+    fn short_name(path: &Path) -> Option<PathBuf> {
+        use std::os::windows::process::CommandExt;
+        let out = std::process::Command::new("cmd")
+            .raw_arg(format!(
+                "/d /c for %I in (\"{}\") do @echo %~sI",
+                path.display()
+            ))
+            .output()
+            .unwrap();
+        let short = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        (short.file_name() != path.file_name() && short.exists()).then_some(short)
     }
 
     #[test]
