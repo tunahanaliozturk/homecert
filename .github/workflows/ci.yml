@@ -52,7 +52,10 @@ jobs:
 
   # The consumer probe (probe/README.md): every consumer on the runner
   # verifies every fixture, with the fixture's root as its only anchor, and
-  # the results must match probe/expected.toml. Nothing is added to a store.
+  # the results must match probe/expected.toml. The consumers add nothing to
+  # a store. Kestrel on the Windows runner, which is thrown away after the
+  # job, writes the intermediate to CurrentUser\CA and the leaf key to a key
+  # container in the user profile.
   probe:
     name: probe (${{ matrix.os }})
     strategy:
@@ -126,7 +129,7 @@ jobs:
           {
             echo "# Consumers"
             echo
-            echo "Written by the probe job of CI run $GITHUB_RUN_ID for commit $GITHUB_SHA. Each consumer was given the fixture's root as its only trust anchor; nothing was added to a certificate store. See probe/README.md for what each case is."
+            echo "Written by the probe job of CI run $GITHUB_RUN_ID for commit $GITHUB_SHA. Each consumer was given the fixture's root as its only trust anchor and added nothing to a certificate store. Kestrel on the Windows runner, which is thrown away after the job, wrote the intermediate to CurrentUser\CA and the leaf key to a key container in the user profile. See probe/README.md for what each case is."
             echo
             cat tables/*.md
           } > consumers.md

@@ -11,8 +11,11 @@ expected.toml, if a control case is rejected anywhere, if a consumer gives no
 verdict, or if a consumer named in --require cannot be run. Writes the
 results as a Markdown section to --table, and prints it.
 
-Nothing here touches a trust store: every consumer is given the fixture's
-root as its only anchor.
+The consumers touch no trust store: every consumer is given the fixture's
+root as its only anchor. Kestrel on Windows writes the intermediate to
+CurrentUser\\CA and the leaf key to a key container in the user profile, so
+it starts there only with --allow-store-writes on GitHub Actions, whose
+runner is thrown away after the job.
 """
 
 from __future__ import annotations

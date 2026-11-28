@@ -2,7 +2,7 @@
 
 homecert's safety rests on name constraints: a copy of the issuer key should not be able to sign for `example.com`. That only holds if the programs that check certificates honour the constraints. The probe asks each one, on each CI system, and compares the answers with [`expected.toml`](expected.toml). The joined results are in [`docs/consumers.md`](../docs/consumers.md).
 
-Nothing here touches a certificate store. Every consumer is given the case's root as its only trust anchor, in memory or as a file.
+The consumers add nothing to a certificate store: each is given the case's root as its only trust anchor, in memory or as a file. One server does write: Kestrel on Windows puts the intermediate into `CurrentUser\CA` and the leaf key into a key container in the user profile, so it runs only on the Windows CI runner, which is thrown away after the job (see [Servers](#servers)).
 
 ## Cases
 
