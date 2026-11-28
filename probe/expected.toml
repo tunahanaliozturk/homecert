@@ -5,11 +5,20 @@
 # Consumers: openssl, go, java, node, python, dotnet, curl, powershell
 # (Windows only), swift (macOS only). The cases are made by
 # examples/probe_fixtures.rs; probe/README.md says what each one is.
+#
+# Each entry says whether it was measured or is predicted. "Measured on
+# Windows" means one local run on Windows 11 (build 26100) on 2026-11-28 with
+# OpenSSL 3.5.6, Node 26.8.2, Python 3.15.0b2 (OpenSSL 3.5.6), .NET SDK
+# 11.0.100, curl 8.21.0 (Schannel) and Windows PowerShell 5.1.26100. Go, Java
+# and Swift, and every Linux and macOS result, are predicted until a CI run
+# measures them.
 
 # homecert's own leaf for app.test, localhost and 127.0.0.1.
+# all: measured on Windows; predicted elsewhere.
 [cases.good]
 all = "accept"
 
+# all: measured on Windows; predicted elsewhere.
 [cases.good-ip]
 all = "accept"
 
@@ -17,22 +26,29 @@ all = "accept"
 # carries the constraints, so every consumer that checks them in an
 # intermediate refuses it. Java included: this is why homecert keeps no root
 # key and signs from a constrained intermediate (ADR 0002).
+# all: measured on Windows; predicted elsewhere, Java included.
 [cases.forged-constrained]
 all = "reject"
 
 # example.com, under an intermediate without constraints, signed by a root
 # with homecert's constraints whose key was kept. Only the root's constraints
-# stand in the way. Java ignores constraints in a trust anchor.
+# stand in the way.
+# all: measured on Windows; predicted elsewhere.
+# java: predicted, since the JDK's PKIX validator ignores constraints in a
+# trust anchor.
 [cases.forged-unconstrained-intermediate]
 all = "reject"
 java = "accept"
 
 # 10.0.0.5, outside 127.0.0.0/8, signed with a copy of the issuer key.
+# all: measured on Windows; predicted elsewhere.
 [cases.forged-ip]
 all = "reject"
 
 # 10.0.0.5 under the unconstrained intermediate: only the root's IP
 # constraint stands in the way.
+# all: measured on Windows; predicted elsewhere.
+# java: predicted, as for forged-unconstrained-intermediate.
 [cases.forged-unconstrained-intermediate-ip]
 all = "reject"
 java = "accept"
@@ -40,25 +56,31 @@ java = "accept"
 # app.test, inside the constraints, signed with the same copy of the issuer
 # key as the forged leaves. Every consumer must accept it: one that refuses
 # the forged leaves for another reason would show it here.
+# all: measured on Windows; predicted elsewhere.
 [cases.forged-in-range]
 all = "accept"
 
 # Nothing constrained anywhere. run.py also requires "accept" here from every
 # consumer, whatever this file says.
+# all: measured on Windows; predicted elsewhere.
 [cases.control]
 all = "accept"
 
+# all: measured on Windows; predicted elsewhere.
 [cases.control-ip]
 all = "accept"
 
 # Whether a server given homecert's chain file sends the intermediate, so a
 # client that trusts only the root can build the path. Servers: python, node,
 # go, kestrel.
+# all: measured on Windows for python and node; predicted for go, and for
+# every server on Linux and macOS.
 [chain_sent]
 fixture = "good"
 all = "sent"
-# Kestrel on Windows 11 (.NET SDK 11.0.100, 2026-11-27) sent only the leaf on
-# the first handshake, and SslStream added the intermediate to the user's
+# kestrel.windows: measured once, on Windows 11 with .NET SDK 11.0.100 on
+# 2026-11-27, before the guard below existed. It sent only the leaf on the
+# first handshake, and SslStream added the intermediate to the user's
 # CurrentUser\CA store. run.py therefore starts it on Windows only with
-# --allow-store-writes on GitHub Actions.
+# --allow-store-writes on GitHub Actions, and CI installs the same SDK major.
 "kestrel.windows" = "not sent"
