@@ -72,6 +72,7 @@ jobs:
           - os: macos-latest
             require: openssl,go,java,node,python,dotnet,curl,swift
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable

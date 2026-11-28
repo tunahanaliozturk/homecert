@@ -345,6 +345,17 @@ CONSUMERS = {
 }
 
 
+def run_consumer(function, cases: list[Case], work: Path):
+    """Runs one consumer. One that runs out of time gives error for every
+    case instead of ending the whole probe."""
+    try:
+        return function(cases, work)
+    except subprocess.TimeoutExpired as e:
+        reason = f"timed out after {e.timeout} s: {e.cmd}"
+        print(f"  {reason}", file=sys.stderr)
+        return {name: ("error", reason) for name, *_ in cases}
+
+
 def version(name: str) -> str:
     if name == "python":
         return f"Python {platform.python_version()}, {ssl.OPENSSL_VERSION}"
@@ -357,17 +368,24 @@ def version(name: str) -> str:
 # --- Servers: is the intermediate sent? -------------------------------------------
 
 
-def start_server(cmd: list[str], cwd: Path) -> tuple[subprocess.Popen, int]:
+def start_server(cmd: list[str], cwd: Path, deadline: float = 120) -> tuple[subprocess.Popen, int]:
     """Starts a server that prints its port on its first line and stops when
-    its standard input ends."""
+    its standard input ends. A server that prints no port within `deadline`
+    seconds is stopped."""
     proc = subprocess.Popen(
         cmd, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True, env=child_env(),
     )
-    line = proc.stdout.readline().strip()
+    # readline() has no timeout, so it runs in a thread that is given up on.
+    first: list[str] = []
+    reader = threading.Thread(target=lambda: first.append(proc.stdout.readline()), daemon=True)
+    reader.start()
+    reader.join(deadline)
+    line = first[0].strip() if first else ""
     if not line.isdigit():
         stop_server(proc)
-        raise RuntimeError(f"no port from {cmd[0]}: {line!r} {proc.stderr.read()[:500]}")
+        why = f"{line!r}" if first else f"no port within {deadline} s"
+        raise RuntimeError(f"no port from {cmd[0]}: {why} {proc.stderr.read()[:500]}")
     return proc, int(line)
 
 
@@ -532,7 +550,7 @@ def probe(args: argparse.Namespace, work: Path) -> int:
     results: dict[str, dict[str, tuple[str, str]]] = {}
     for consumer, (function, _) in CONSUMERS.items():
         print(f"running {consumer}", file=sys.stderr)
-        verdicts = function(cases, work)
+        verdicts = run_consumer(function, cases, work)
         if verdicts is None:
             print(f"  {consumer} is not available here", file=sys.stderr)
             continue

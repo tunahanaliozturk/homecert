@@ -9,6 +9,7 @@ import json
 import os
 import socket
 import ssl
+import subprocess
 import sys
 import tempfile
 import threading
@@ -65,6 +66,24 @@ class ServerShutdown(unittest.TestCase):
             run.stop_server(proc, deadline=1)
             self.assertIsNotNone(proc.returncode)
             self.assertLess(time.monotonic() - started, 30)
+
+
+class Deadlines(unittest.TestCase):
+    def test_a_server_that_prints_no_port_is_stopped_at_the_deadline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = "import time\ntime.sleep(60)\n"
+            started = time.monotonic()
+            with self.assertRaises(RuntimeError):
+                run.start_server([sys.executable, "-c", script], Path(tmp), deadline=1)
+            self.assertLess(time.monotonic() - started, 30)
+
+    def test_a_consumer_that_times_out_gives_error_for_every_case(self):
+        def stuck(cases, work):
+            raise subprocess.TimeoutExpired(["stuck"], 600)
+
+        cases = [("a", Path("r"), Path("c"), "app.test", 1), ("b", Path("r"), Path("c"), "x", 1)]
+        verdicts = run.run_consumer(stuck, cases, Path("."))
+        self.assertEqual({name: v for name, (v, _) in verdicts.items()}, {"a": "error", "b": "error"})
 
 
 class ChildEnvironment(unittest.TestCase):
