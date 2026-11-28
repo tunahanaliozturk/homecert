@@ -14,10 +14,12 @@ The consumers add nothing to a certificate store: each is given the case's root 
 | `good-ip` | the same | `127.0.0.1` | So is an address inside `127.0.0.0/8`. |
 | `forged-constrained` | homecert's intermediate, leaf signed with a copy of its key | `example.com` | The intermediate's constraints stop a stolen key. |
 | `forged-unconstrained-intermediate` | a root with homecert's constraints, an unconstrained intermediate under it | `example.com` | Whether the root's own constraints are enforced. homecert never keeps a root key, so this chain exists only here. |
-| `forged-ip` | homecert's intermediate, leaf signed with a copy of its key | `10.0.0.5` | IP constraints, outside `127.0.0.0/8`. |
+| `forged-ip` | homecert's intermediate, leaf signed with a copy of its key | `10.0.0.5` | The intermediate's IP constraints, outside `127.0.0.0/8`. |
+| `forged-unconstrained-intermediate-ip` | as `forged-unconstrained-intermediate` | `10.0.0.5` | Whether the root's own IP constraints are enforced. |
+| `forged-in-range` | homecert's intermediate, leaf signed with a copy of its key | `app.test` | A name inside the constraints, signed the forged way. Every consumer must accept it. |
 | `control`, `control-ip` | nothing constrained anywhere | `example.com`, `10.0.0.5` | Every consumer must accept these. A harness that rejects everything fails here. |
 
-The forged leaves fail only because of the constraints: the control chain carries the same names and is accepted. The example's own tests check every verdict with rustls-webpki and, where it is installed, `openssl verify`.
+Each forged leaf holds only the case's host. Two accepted cases show that the forged leaves fail for the constraints and nothing else: the control chain carries the same names with no constraint anywhere, and `forged-in-range` is signed with the same copy of the issuer key as `forged-constrained` and `forged-ip`. The example's own tests check every verdict with rustls-webpki and, where it is installed, `openssl verify`.
 
 ## Consumers
 

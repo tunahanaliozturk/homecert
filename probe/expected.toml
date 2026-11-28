@@ -31,6 +31,18 @@ java = "accept"
 [cases.forged-ip]
 all = "reject"
 
+# 10.0.0.5 under the unconstrained intermediate: only the root's IP
+# constraint stands in the way.
+[cases.forged-unconstrained-intermediate-ip]
+all = "reject"
+java = "accept"
+
+# app.test, inside the constraints, signed with the same copy of the issuer
+# key as the forged leaves. Every consumer must accept it: one that refuses
+# the forged leaves for another reason would show it here.
+[cases.forged-in-range]
+all = "accept"
+
 # Nothing constrained anywhere. run.py also requires "accept" here from every
 # consumer, whatever this file says.
 [cases.control]

@@ -13,7 +13,8 @@
 //! way someone holding a copy of `issuer-key.pem` would make them: with rcgen
 //! directly, not through `issue`, which would refuse. One of them needs a root
 //! key, which homecert never keeps, so it exists only here. The root keys made
-//! here are never written.
+//! here are never written. One forged leaf is for a name inside the
+//! constraints, which every consumer must accept.
 
 use std::error::Error;
 use std::fs;
@@ -50,7 +51,7 @@ struct Case {
 /// The cases, with the verdict of a verifier that enforces name constraints
 /// in every certificate of the path, the root included. `probe/expected.toml`
 /// holds the verdict of each real consumer.
-const CASES: [(Case, bool); 7] = [
+const CASES: [(Case, bool); 9] = [
     (case("good", "good", "app.test"), true),
     (case("good-ip", "good", "127.0.0.1"), true),
     (
@@ -66,6 +67,15 @@ const CASES: [(Case, bool); 7] = [
         false,
     ),
     (case("forged-ip", "forged-ip", "10.0.0.5"), false),
+    (
+        case(
+            "forged-unconstrained-intermediate-ip",
+            "forged-unconstrained-intermediate-ip",
+            "10.0.0.5",
+        ),
+        false,
+    ),
+    (case("forged-in-range", "forged-in-range", "app.test"), true),
     (case("control", "control", "example.com"), true),
     (case("control-ip", "control", "10.0.0.5"), true),
 ];
@@ -113,12 +123,25 @@ fn chains(now: OffsetDateTime) -> Result<Vec<Chain>, Box<dyn Error>> {
         },
         forge("forged-constrained", "example.com")?,
         forge("forged-ip", "10.0.0.5")?,
+        // The same copy of the key, for a name inside the constraints: every
+        // consumer must accept it, so a consumer that refuses the forged
+        // leaves for any reason but the constraints fails here.
+        forge("forged-in-range", "app.test")?,
         // A root with homecert's constraints whose key was kept, and an
         // intermediate under it without any.
         hand_built(
             "forged-unconstrained-intermediate",
             Some(&local),
             "example.com",
+            now,
+            later,
+        )?,
+        // The same, for an address outside 127.0.0.0/8: whether the root's
+        // IP constraints are enforced.
+        hand_built(
+            "forged-unconstrained-intermediate-ip",
+            Some(&local),
+            "10.0.0.5",
             now,
             later,
         )?,
@@ -332,9 +355,59 @@ mod tests {
         }
     }
 
-    /// The forged chains must fail for the constraints alone: with the same
-    /// keys and names but no constraint anywhere, the control, they pass.
-    /// Every case names a chain that exists, and both verdicts occur.
+    /// A copy of the issuer key signing a name inside the constraints gives a
+    /// leaf every verifier accepts. Without this case, a consumer that
+    /// refused the forged leaves for another reason, such as how they were
+    /// signed, would show `reject` everywhere and pass.
+    #[test]
+    fn a_forged_leaf_for_an_in_range_name_is_accepted() {
+        let chains = fixtures();
+        let (case, ok) = CASES
+            .iter()
+            .find(|(c, _)| c.name == "forged-in-range")
+            .expect("no forged-in-range case");
+        assert!(*ok);
+        let forged = chain(&chains, case);
+        let constrained = chains
+            .iter()
+            .find(|c| c.name == "forged-constrained")
+            .unwrap();
+        // The same intermediate, so the same copy of its key signed both.
+        assert_eq!(
+            ders(&forged.served_pem)[1],
+            ders(&constrained.served_pem)[1]
+        );
+        assert_eq!(webpki_accepts(forged, case.host), Ok(true));
+    }
+
+    /// The root's own constraints are probed for a name and, on their own,
+    /// for an address: each leaf under the unconstrained intermediate holds
+    /// only the case's host, so a refusal is about that one name.
+    #[test]
+    fn root_constraints_are_probed_for_a_name_and_for_an_address() {
+        let chains = fixtures();
+        for (name, is_ip) in [
+            ("forged-unconstrained-intermediate", false),
+            ("forged-unconstrained-intermediate-ip", true),
+        ] {
+            let (case, ok) = CASES
+                .iter()
+                .find(|(c, _)| c.name == name)
+                .unwrap_or_else(|| panic!("no {name} case"));
+            assert!(!ok, "{name}");
+            assert_eq!(case.host.parse::<IpAddr>().is_ok(), is_ip, "{name}");
+            let leaf = ders(&chain(&chains, case).served_pem).remove(0);
+            let (_, cert) = x509_parser::parse_x509_certificate(&leaf).unwrap();
+            let san = cert.subject_alternative_name().unwrap().unwrap();
+            assert_eq!(san.value.general_names.len(), 1, "{name}");
+        }
+    }
+
+    /// Every case names a chain that exists, both verdicts occur, and each
+    /// chain serves a leaf and one intermediate. That the forged leaves fail
+    /// for the constraints alone rests on two accepted cases: the control
+    /// chain carries the same names with no constraint anywhere, and
+    /// `forged-in-range` is signed with the same copy of the issuer key.
     #[test]
     fn the_cases_hold_both_verdicts_and_name_real_chains() {
         let chains = fixtures();
