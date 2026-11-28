@@ -33,7 +33,7 @@ The forged leaves fail only because of the constraints: the control chain carrie
 | powershell | Windows only. CryptoAPI through a chain engine whose only root is the case's root, then the SSL policy for the host ([`consumers/verify.ps1`](consumers/verify.ps1)). |
 | swift | macOS only. `SecTrust` with the root as the only anchor ([`consumers/verify.swift`](consumers/verify.swift)). |
 
-Each consumer prints `accept`, `reject`, or `error`. `error` means the harness failed (no connection, a file it could not read), and never counts as a refusal.
+Each consumer prints `accept`, `reject`, or `error`. `reject` means the verifier itself refused the certificate; [ADR 0009](../docs/adr/0009-probe-anchors-in-memory.md) lists what counts for each consumer. `error` is anything else (no connection, a server that hung up or sent a TLS alert, a file it could not read) and never counts as a refusal. `HarnessFailures` in [`test_run.py`](test_run.py) checks this for every consumer installed: run it with `HOMECERT_PROBE_FIXTURES` set to a fixture directory. It passed locally for OpenSSL, Node, Python, .NET, curl and PowerShell; Java, Go and Swift are checked only by the CI job.
 
 The PowerShell consumer first allowed an unknown root instead of trusting this one. CryptoAPI then checks no name constraints at all, and every forged chain passed. A root has to be trusted, here through an in-memory exclusive root, before its constraints or the intermediate's are checked.
 
