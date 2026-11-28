@@ -12,6 +12,11 @@
 # 11.0.100, curl 8.21.0 (Schannel) and Windows PowerShell 5.1.26100. Go, Java
 # and Swift, and every Linux and macOS result, are predicted until a CI run
 # measures them.
+#
+# CI run 46197564880 on 2026-11-29 (ubuntu-latest, macos-latest and
+# windows-latest; versions in docs/consumers.md) measured every entry,
+# Go, Java and Swift included, and each prediction below held. The per-entry
+# notes keep saying "predicted" to show which values were written first.
 
 # homecert's own leaf for app.test, localhost and 127.0.0.1.
 # all: measured on Windows; predicted elsewhere.
