@@ -213,12 +213,12 @@ fn a_leaf_does_not_outlive_its_issuer() {
     }
 }
 
-/// A serial of 16 random bytes: positive, and not rcgen's default, which is
-/// SHA-256 of the public key cut to 20 bytes.
+/// A serial of 16 random bytes: exactly 16, positive, and not rcgen's
+/// default, which is SHA-256 of the public key cut to 20 bytes.
 fn assert_random_serial(der: &[u8]) {
     let cert = parse(der);
     let serial = cert.raw_serial();
-    assert!(serial.len() >= 8, "{serial:02x?}");
+    assert_eq!(serial.len(), 16, "{serial:02x?}");
     assert_eq!(serial[0] & 0x80, 0, "negative: {serial:02x?}");
     let hash = ring::digest::digest(
         &ring::digest::SHA256,
@@ -254,11 +254,28 @@ fn leaf_serials_are_random_and_positive() {
     }
 }
 
+/// Two CAs never share a serial, so a constant one fails here.
 #[test]
 fn root_and_issuer_serials_are_random_and_positive() {
-    let ca = Ca::create(Constraints::local(), OffsetDateTime::now_utc()).unwrap();
-    assert_random_serial(&ders(ca.root_pem()).remove(0));
-    assert_random_serial(&ders(ca.issuer_pem()).remove(0));
+    let cas: Vec<Ca> = (0..2)
+        .map(|_| Ca::create(Constraints::local(), OffsetDateTime::now_utc()).unwrap())
+        .collect();
+    let serials: Vec<Vec<u8>> = cas
+        .iter()
+        .flat_map(|ca| {
+            [
+                ders(ca.root_pem()).remove(0),
+                ders(ca.issuer_pem()).remove(0),
+            ]
+        })
+        .map(|der| {
+            assert_random_serial(&der);
+            parse(&der).raw_serial().to_vec()
+        })
+        .collect();
+    // Root and issuer of the first CA, then of the second.
+    assert_ne!(serials[0], serials[2], "two roots share a serial");
+    assert_ne!(serials[1], serials[3], "two issuers share a serial");
 }
 
 #[test]
