@@ -49,7 +49,9 @@ Kestrel on Windows also puts the leaf key into a key container in the user profi
 
 ```text
 cargo run --example probe_fixtures -- <new directory>
-python probe/run.py <that directory> [--require openssl,node,...] [--table out.md]
+python probe/run.py <that directory> [--require openssl,node,...] [--table out.md] [--keep]
 ```
 
 Python 3.11 or newer; 3.13 or newer also counts the certificates a server sends. A consumer that is not installed is skipped and listed, unless `--require` names it. The run exits 1 if any result differs from `expected.toml`, if a control case is rejected anywhere, or if a required consumer did not run.
+
+`run.py` writes split chains, built servers and the cases file into `work` inside the fixture directory and removes it at the end unless `--keep` is given. The fixture directory itself, with each chain's owner-only `key.pem`, is left for you to delete. Every consumer, build and server runs with `DOTNET_GENERATE_ASPNET_CERTIFICATE=false`, `DOTNET_NOLOGO=1` and `DOTNET_CLI_TELEMETRY_OPTOUT=1`, so `dotnet` does not create the ASP.NET development certificate on a first run.

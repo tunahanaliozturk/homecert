@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import time
@@ -60,6 +61,34 @@ class ServerShutdown(unittest.TestCase):
             run.stop_server(proc, deadline=1)
             self.assertIsNotNone(proc.returncode)
             self.assertLess(time.monotonic() - started, 30)
+
+
+class ChildEnvironment(unittest.TestCase):
+    """dotnet must not create the ASP.NET development certificate, which it
+    does on a first run and which would add it to a store."""
+
+    WANT = {
+        "DOTNET_GENERATE_ASPNET_CERTIFICATE": "false",
+        "DOTNET_NOLOGO": "1",
+        "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
+    }
+    SHOW = "import json, os; print(json.dumps({k: os.environ.get(k) for k in %r}))"
+
+    def test_a_consumer_gets_the_dotnet_variables(self):
+        out = run.run([sys.executable, "-c", self.SHOW % list(self.WANT)])
+        self.assertEqual(json.loads(out.stdout), self.WANT)
+
+    def test_a_server_gets_the_dotnet_variables(self):
+        script = (
+            "import os, sys\n"
+            f"ok = all(os.environ.get(k) == v for k, v in {self.WANT!r}.items())\n"
+            "print(4433 if ok else 'missing', flush=True)\n"
+            "sys.stdin.read()\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, port = run.start_server([sys.executable, "-c", script], Path(tmp))
+            run.stop_server(proc)
+        self.assertEqual(port, 4433)
 
 
 if __name__ == "__main__":

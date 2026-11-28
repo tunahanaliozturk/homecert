@@ -3,7 +3,7 @@ fixture, and the results are compared with expected.toml.
 
 Usage:
     cargo run --example probe_fixtures -- <dir>
-    python probe/run.py <dir> [--require a,b,...] [--table out.md] [--allow-store-writes]
+    python probe/run.py <dir> [--require a,b,...] [--table out.md] [--allow-store-writes] [--keep]
 
 Needs Python 3.11 or newer (tomllib); 3.13 or newer also counts the
 certificates a server sends. Exits 1 if any result differs from
@@ -50,12 +50,22 @@ def is_ip(host: str) -> bool:
         return False
 
 
-def run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
+def child_env() -> dict[str, str]:
+    """The environment of every consumer, build and server."""
     env = dict(os.environ)
     # A module path inherited from PowerShell 7 breaks Windows PowerShell.
     env.pop("PSModulePath", None)
+    # On its first run, dotnet creates the ASP.NET development certificate
+    # and may trust it; none of that is wanted here.
+    env["DOTNET_GENERATE_ASPNET_CERTIFICATE"] = "false"
+    env["DOTNET_NOLOGO"] = "1"
+    env["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1"
+    return env
+
+
+def run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
     return subprocess.run(
-        cmd, capture_output=True, text=True, timeout=TIMEOUT, env=env, **kwargs
+        cmd, capture_output=True, text=True, timeout=TIMEOUT, env=child_env(), **kwargs
     )
 
 
@@ -281,7 +291,7 @@ def start_server(cmd: list[str], cwd: Path) -> tuple[subprocess.Popen, int]:
     its standard input ends."""
     proc = subprocess.Popen(
         cmd, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, text=True,
+        stderr=subprocess.PIPE, text=True, env=child_env(),
     )
     line = proc.stdout.readline().strip()
     if not line.isdigit():
@@ -412,12 +422,22 @@ def main() -> int:
         help="start Kestrel on Windows, which writes to CurrentUser\\CA; "
         "honoured only on GitHub Actions",
     )
+    parser.add_argument(
+        "--keep", action="store_true", help="keep the work directory inside the fixtures"
+    )
     args = parser.parse_args()
+    work = args.fixtures.resolve() / "work"
+    work.mkdir(exist_ok=True)
+    try:
+        return probe(args, work)
+    finally:
+        if not args.keep:
+            shutil.rmtree(work, ignore_errors=True)
 
+
+def probe(args: argparse.Namespace, work: Path) -> int:
     fixtures = args.fixtures.resolve()
     expected = tomllib.loads((HERE / "expected.toml").read_text(encoding="utf-8"))
-    work = fixtures / "work"
-    work.mkdir(exist_ok=True)
     problems: list[str] = []
 
     rows = [line.split("\t") for line in (fixtures / "cases.tsv").read_text(encoding="utf-8").splitlines()]
