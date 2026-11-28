@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import ssl
 import sys
 import tempfile
 import time
@@ -89,6 +90,63 @@ class ChildEnvironment(unittest.TestCase):
             proc, port = run.start_server([sys.executable, "-c", script], Path(tmp))
             run.stop_server(proc)
         self.assertEqual(port, 4433)
+
+
+class OnlyACertificateRefusalCounts(unittest.TestCase):
+    """A failure of the harness must come out as error, never as reject or
+    as a server that did not send the intermediate."""
+
+    def test_openssl_rejects_only_with_an_error_at_depth_line(self):
+        refusal = (
+            "CN=example.com error 47 at 0 depth lookup: permitted subtree violation "
+            "error leaf.pem: verification failed"
+        )
+        self.assertEqual(run.openssl_verdict(2, refusal), "reject")
+        self.assertEqual(run.openssl_verdict(0, "leaf.pem: OK"), "accept")
+        # An empty leaf file, as OpenSSL 3.5.6 reports it: exit 2 as well.
+        self.assertEqual(
+            run.openssl_verdict(2, "Could not find certificate file from leaf.pem"), "error"
+        )
+        self.assertEqual(run.openssl_verdict(1, "Error loading file root.pem"), "error")
+
+    def test_curl_rejects_on_60_and_on_35_only_for_a_certificate_error(self):
+        self.assertEqual(run.curl_verdict(0, ""), "accept")
+        self.assertEqual(
+            run.curl_verdict(60, "curl: (60) schannel: error 0x00004000 More details here"),
+            "reject",
+        )
+        self.assertEqual(
+            run.curl_verdict(
+                35, "curl: (35) OpenSSL/3.5.6: error:0A000086:SSL routines::certificate verify failed"
+            ),
+            "reject",
+        )
+        self.assertEqual(
+            run.curl_verdict(35, "curl: (35) schannel: SEC_E_UNTRUSTED_ROOT (0x80090325)"),
+            "reject",
+        )
+        # A server that hangs up mid-handshake is not a refusal.
+        self.assertEqual(
+            run.curl_verdict(35, "curl: (35) Recv failure: Connection was reset"), "error"
+        )
+        self.assertEqual(
+            run.curl_verdict(
+                35, "curl: (35) schannel: failed to receive handshake, SSL/TLS connection failed"
+            ),
+            "error",
+        )
+        self.assertEqual(run.curl_verdict(7, "curl: (7) Failed to connect"), "error")
+
+    def test_only_a_missing_issuer_means_the_intermediate_was_not_sent(self):
+        missing = ssl.SSLCertVerificationError(1, "unable to get local issuer certificate")
+        missing.verify_code = 20
+        self.assertEqual(run.chain_error(missing), "not sent")
+        mismatch = ssl.SSLCertVerificationError(1, "hostname mismatch")
+        mismatch.verify_code = 62
+        self.assertEqual(run.chain_error(mismatch), "error")
+        self.assertEqual(run.chain_error(ssl.SSLError(1, "wrong version number")), "error")
+        self.assertEqual(run.chain_error(ssl.SSLEOFError(8, "EOF in violation of protocol")), "error")
+        self.assertEqual(run.chain_error(ConnectionRefusedError(10061, "refused")), "error")
 
 
 if __name__ == "__main__":

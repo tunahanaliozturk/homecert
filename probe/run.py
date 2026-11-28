@@ -24,6 +24,7 @@ import argparse
 import ipaddress
 import os
 import platform
+import re
 import shutil
 import socket
 import ssl
@@ -178,11 +179,21 @@ def consumer_openssl(cases: list[Case], work: Path):
              "-CAfile", str(root), "-untrusted", str(untrusted), str(leaf)]
         )
         text = (out.stdout + out.stderr).strip().replace("\n", " ")
-        # 2 is a failed verification; 1 and anything else is a usage or file
-        # error, which must not pass as a refusal.
-        verdict = {0: "accept", 2: "reject"}.get(out.returncode, "error")
+        verdict = openssl_verdict(out.returncode, text)
         verdicts[name] = (verdict, "" if verdict == "accept" else text)
     return verdicts
+
+
+def openssl_verdict(returncode: int, text: str) -> str:
+    """A refusal is a failed verification that names the error and the depth
+    ("error 47 at 0 depth lookup"). Exit 2 alone is not enough: an empty leaf
+    file gives 2 as well. Exit 1 and anything else is a usage or file error."""
+    refused = re.search(r"\berror \d+ at \d+ depth lookup", text)
+    if returncode == 0 and not refused:
+        return "accept"
+    if returncode != 0 and refused:
+        return "reject"
+    return "error"
 
 
 def consumer_python(cases: list[Case], work: Path):
@@ -217,16 +228,34 @@ def consumer_curl(cases: list[Case], work: Path):
              f"https://{url_host}:{port}/"]
         )
         reason = f"exit {out.returncode}: {out.stderr.strip()}"
-        # 60: the peer's certificate was refused; 35: the TLS handshake failed,
-        # which is how some backends report it. Anything else (7 could not
-        # connect, 28 timed out, 2 bad option) is the harness's fault.
-        if out.returncode == 0:
-            verdicts[name] = ("accept", "")
-        elif out.returncode in (35, 60):
-            verdicts[name] = ("reject", reason)
-        else:
-            verdicts[name] = ("error", reason)
+        verdict = curl_verdict(out.returncode, out.stderr)
+        verdicts[name] = (verdict, "" if verdict == "accept" else reason)
     return verdicts
+
+
+def curl_verdict(returncode: int, stderr: str) -> str:
+    """60: the peer's certificate was refused. 35: the TLS handshake failed,
+    which is how some backends report a refused certificate, but also how
+    every backend reports a server that hung up; so 35 counts only when
+    curl names a certificate verification error. Anything else (7 could not
+    connect, 28 timed out, 2 bad option) is the harness's fault."""
+    if returncode == 0:
+        return "accept"
+    if returncode == 60:
+        return "reject"
+    if returncode == 35 and CURL_CERT_ERROR.search(stderr):
+        return "reject"
+    return "error"
+
+
+# How curl's TLS backends name a refused certificate: OpenSSL and LibreSSL
+# ("certificate verify failed"), Schannel (SEC_E_ and CERT_E_ codes for
+# certificates and trust), and the Secure Transport wording.
+CURL_CERT_ERROR = re.compile(
+    r"certificate verify failed|SEC_E_UNTRUSTED_ROOT|SEC_E_CERT_|CERT_E_|"
+    r"CERT_TRUST_|certificate is not trusted|server certificate verification failed",
+    re.IGNORECASE,
+)
 
 
 def consumer_program(tool: str, cmd: list[str], cwd: Path = CONSUMERS_DIR):
@@ -330,10 +359,17 @@ def chain_sent(root: Path, port: int) -> tuple[str, str]:
                         return "not sent", f"{count} certificate sent"
                     return "sent", f"{count} certificates sent"
                 return "sent", "handshake verified"
-    except ssl.SSLError as e:
-        return "not sent", str(e)
     except OSError as e:
-        return "error", str(e)
+        return chain_error(e), str(e)
+
+
+def chain_error(e: OSError) -> str:
+    """What a failed handshake in chain_sent says about the chain. Only
+    X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY (20) means the server left
+    the intermediate out; any other failure is the harness's."""
+    if isinstance(e, ssl.SSLCertVerificationError) and e.verify_code == 20:
+        return "not sent"
+    return "error"
 
 
 def kestrel_may_start(os_name: str, allow_store_writes: bool, env: Mapping[str, str]) -> bool:
