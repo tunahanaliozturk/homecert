@@ -274,15 +274,33 @@ def version(name: str) -> str:
 
 
 def start_server(cmd: list[str], cwd: Path) -> tuple[subprocess.Popen, int]:
-    """Starts a server that prints its port on its first line."""
+    """Starts a server that prints its port on its first line and stops when
+    its standard input ends."""
     proc = subprocess.Popen(
-        cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        cmd, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True,
     )
     line = proc.stdout.readline().strip()
     if not line.isdigit():
-        proc.kill()
+        stop_server(proc)
         raise RuntimeError(f"no port from {cmd[0]}: {line!r} {proc.stderr.read()[:500]}")
     return proc, int(line)
+
+
+def stop_server(proc: subprocess.Popen, deadline: float = 10) -> None:
+    """Closes the server's standard input so it can shut down and clean up
+    (on Windows, Kestrel's leaf key sits in a key container in the user
+    profile, which a killed process never gets to delete), and kills it only
+    if it is still running after `deadline` seconds."""
+    try:
+        proc.stdin.close()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=deadline)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
 
 
 def chain_sent(root: Path, port: int) -> tuple[str, str]:
@@ -348,8 +366,7 @@ def servers(good: Path, work: Path, allow_store_writes: bool) -> dict[str, tuple
         try:
             results[name] = chain_sent(root, port)
         finally:
-            proc.kill()
-            proc.wait()
+            stop_server(proc)
     return results
 
 

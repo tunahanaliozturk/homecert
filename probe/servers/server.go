@@ -1,11 +1,12 @@
 // An HTTPS server as a Go developer writes one, given homecert's files.
 // Usage: go run server.go <chain file> <key file>. Prints the port, then
-// serves on 127.0.0.1 until killed.
+// serves on 127.0.0.1 until its standard input ends.
 package main
 
 import (
 	"crypto/tls"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -29,5 +30,9 @@ func main() {
 			fmt.Fprintln(w, "ok")
 		}),
 	}
+	go func() {
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		os.Exit(0)
+	}()
 	fmt.Fprintln(os.Stderr, server.ServeTLS(listener, "", ""))
 }

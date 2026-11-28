@@ -43,6 +43,8 @@ The probe also starts HTTPS servers with the `good` chain and key and connects w
 
 On Windows, Kestrel's `SslStream` adds the intermediate to the user's `CurrentUser\CA` store when it starts. `run.py` therefore starts Kestrel on Windows only when it is given `--allow-store-writes` and `GITHUB_ACTIONS` is `true`, since a GitHub Actions runner is thrown away after the job. `CI` alone is not enough. The Windows CI job passes the flag, and a run with the flag fails if Kestrel was skipped.
 
+Kestrel on Windows also puts the leaf key into a key container in the user profile (under `%APPDATA%\Microsoft\Crypto`), which .NET deletes only when the certificate is disposed. Each server therefore stops when its standard input ends: `run.py` closes it, waits up to 10 seconds, and only then kills the server. Whether the container is in fact gone afterwards has not been checked, since Kestrel never runs on a developer's machine.
+
 ## Running it
 
 ```text
