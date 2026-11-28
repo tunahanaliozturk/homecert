@@ -424,6 +424,8 @@ def main() -> int:
                 problems.append(f"{name} / {consumer}: the control chain was not accepted")
             cells[(name, consumer)] = cell
             if reason:
+                # The table is committed: no local paths in it.
+                reason = " ".join(reason.replace(str(fixtures), "<fixtures>").split())
                 reasons.append(f"- `{name}`, {consumer}: {reason[:300]}")
 
     print("checking which servers send the intermediate", file=sys.stderr)
