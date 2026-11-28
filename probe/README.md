@@ -41,7 +41,7 @@ The PowerShell consumer first allowed an unknown root instead of trusting this o
 
 The probe also starts HTTPS servers with the `good` chain and key and connects with only the root trusted, to see whether each server sends the intermediate: Python's `ssl`, Node's `https`, Go's `net/http` and ASP.NET Core Kestrel ([`servers/`](servers/)).
 
-On Windows, Kestrel's `SslStream` adds the intermediate to the user's `CurrentUser\CA` store when it starts. `run.py` therefore starts Kestrel on Windows only when `CI` is set, since a CI runner is thrown away after the job.
+On Windows, Kestrel's `SslStream` adds the intermediate to the user's `CurrentUser\CA` store when it starts. `run.py` therefore starts Kestrel on Windows only when it is given `--allow-store-writes` and `GITHUB_ACTIONS` is `true`, since a GitHub Actions runner is thrown away after the job. `CI` alone is not enough. The Windows CI job passes the flag, and a run with the flag fails if Kestrel was skipped.
 
 ## Running it
 

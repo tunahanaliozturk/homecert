@@ -16,7 +16,7 @@ Two things went wrong in the first version of the probe, both seen on Windows 11
 - Every consumer gets the fixture's root as its only trust anchor, in memory or as a file it is pointed at: `-CAfile` with `-no-CApath -no-CAstore`, a one-entry key store for Java, `CustomRootTrust` for .NET, `SecTrustSetAnchorCertificates` with anchors only for Swift, `cafile` or `ca` for Python and Node, `--cacert` for curl. Nothing is added to a store.
 - On Windows, CryptoAPI is reached through a chain engine whose exclusive root store (`hExclusiveRoot`) is an in-memory store holding only the fixture's root, then the SSL policy for the host. That is what .NET's `CustomRootTrust` does on Windows, and it makes CryptoAPI treat the root as trusted, which is when it checks constraints.
 - A consumer prints `accept`, `reject` or `error`. `reject` is reserved for the TLS library or verifier refusing the certificate (OpenSSL exit 2, `SSLCertVerificationError`, `AuthenticationException`, `SSLException` or `CertificateException`, curl exit 35 or 60, a Node error that is not a system call error). Anything else is `error`, which never matches `expected.toml`.
-- A server whose platform writes to a store is not started outside CI. Kestrel on Windows is the one case: its `SslStream` added the intermediate to `CurrentUser\CA`.
+- A server whose platform writes to a store is started only with `--allow-store-writes` on a GitHub Actions runner (`GITHUB_ACTIONS` is `true`), which is thrown away after the job. Kestrel on Windows is the one case: its `SslStream` added the intermediate to `CurrentUser\CA`. `CI` being set is not enough, since a developer may have it set.
 
 ## Consequences
 

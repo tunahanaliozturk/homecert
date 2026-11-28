@@ -47,5 +47,6 @@ fixture = "good"
 all = "sent"
 # Kestrel on Windows 11 (.NET SDK 11.0.100, 2026-11-27) sent only the leaf on
 # the first handshake, and SslStream added the intermediate to the user's
-# CurrentUser\CA store. run.py therefore starts it on Windows only under CI.
+# CurrentUser\CA store. run.py therefore starts it on Windows only with
+# --allow-store-writes on GitHub Actions.
 "kestrel.windows" = "not sent"

@@ -63,6 +63,9 @@ jobs:
             require: openssl,go,java,node,python,dotnet,curl
           - os: windows-latest
             require: openssl,go,java,node,python,dotnet,curl,powershell
+            # Kestrel writes to CurrentUser\CA on Windows; this runner is
+            # thrown away after the job.
+            store-writes: --allow-store-writes
           - os: macos-latest
             require: openssl,go,java,node,python,dotnet,curl,swift
     runs-on: ${{ matrix.os }}
@@ -87,6 +90,8 @@ jobs:
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: "10.0.x"
+      - name: Test the probe's own decisions
+        run: python -m unittest discover -s probe
       - name: Write the fixtures
         shell: bash
         run: cargo run --example probe_fixtures -- "$RUNNER_TEMP/fixtures"
@@ -96,6 +101,7 @@ jobs:
           python probe/run.py "$RUNNER_TEMP/fixtures"
           --require "${{ matrix.require }}"
           --table "$RUNNER_TEMP/consumers-${{ matrix.os }}.md"
+          ${{ matrix.store-writes }}
       - uses: actions/upload-artifact@v7
         if: always()
         with:

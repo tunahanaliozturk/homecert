@@ -3,7 +3,7 @@ fixture, and the results are compared with expected.toml.
 
 Usage:
     cargo run --example probe_fixtures -- <dir>
-    python probe/run.py <dir> [--require a,b,...] [--table out.md]
+    python probe/run.py <dir> [--require a,b,...] [--table out.md] [--allow-store-writes]
 
 Needs Python 3.11 or newer (tomllib); 3.13 or newer also counts the
 certificates a server sends. Exits 1 if any result differs from
@@ -28,6 +28,7 @@ import subprocess
 import sys
 import threading
 import tomllib
+from collections.abc import Mapping
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -304,7 +305,18 @@ def chain_sent(root: Path, port: int) -> tuple[str, str]:
         return "error", str(e)
 
 
-def servers(good: Path, work: Path) -> dict[str, tuple[str, str]]:
+def kestrel_may_start(os_name: str, allow_store_writes: bool, env: Mapping[str, str]) -> bool:
+    """On Windows, Kestrel's SslStream adds the server's intermediate to the
+    user's CurrentUser\\CA store. It starts there only when the caller passed
+    --allow-store-writes and the run is a GitHub Actions job, whose runner is
+    thrown away afterwards. CI being set is not enough: a developer may have
+    it set, and so does every other CI system."""
+    if os_name != "windows":
+        return True
+    return allow_store_writes and env.get("GITHUB_ACTIONS") == "true"
+
+
+def servers(good: Path, work: Path, allow_store_writes: bool) -> dict[str, tuple[str, str]]:
     chain, key, root = good / "chain.pem", good / "key.pem", good / "root.pem"
     results = {}
 
@@ -320,11 +332,12 @@ def servers(good: Path, work: Path) -> dict[str, tuple[str, str]]:
     for name, (tool, command) in builds.items():
         if not shutil.which(tool):
             continue
-        if name == "kestrel" and OS == "windows" and not os.environ.get("CI"):
-            # SslStream on Windows adds the server's intermediate to the
-            # user's CurrentUser\CA store. A CI runner is thrown away after
-            # the job; a developer's machine is not.
-            results[name] = ("skipped", "adds the intermediate to CurrentUser\\CA; runs only where CI is set")
+        if name == "kestrel" and not kestrel_may_start(OS, allow_store_writes, os.environ):
+            results[name] = (
+                "skipped",
+                "adds the intermediate to CurrentUser\\CA; runs only with "
+                "--allow-store-writes on GitHub Actions",
+            )
             continue
         try:
             cmd = command()
@@ -373,6 +386,12 @@ def main() -> int:
     parser.add_argument("fixtures", type=Path)
     parser.add_argument("--require", default="", help="consumers that must run, comma-separated")
     parser.add_argument("--table", type=Path, help="write the Markdown section here")
+    parser.add_argument(
+        "--allow-store-writes",
+        action="store_true",
+        help="start Kestrel on Windows, which writes to CurrentUser\\CA; "
+        "honoured only on GitHub Actions",
+    )
     args = parser.parse_args()
 
     fixtures = args.fixtures.resolve()
@@ -430,13 +449,13 @@ def main() -> int:
 
     print("checking which servers send the intermediate", file=sys.stderr)
     good = fixtures / expected["chain_sent"]["fixture"]
-    sent = servers(good, work)
+    sent = servers(good, work, args.allow_store_writes)
     for server, (result, detail) in sent.items():
         want = expected_verdict(expected["chain_sent"], server)
         if result != want and result != "skipped":
             problems.append(f"chain from {server}: {result}, expected {want}: {detail}")
-        if result == "skipped" and os.environ.get("CI"):
-            problems.append(f"chain from {server}: skipped under CI")
+        if result == "skipped" and args.allow_store_writes:
+            problems.append(f"chain from {server}: skipped although --allow-store-writes was passed")
     # A required toolchain must also have run its server.
     for server, tool in {"node": "node", "go": "go", "kestrel": "dotnet"}.items():
         if tool in required and server not in sent:
